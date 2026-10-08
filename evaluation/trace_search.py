@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
+from evaluation.function_grounding import FunctionGrounder
 from evaluation.models import CodeLocation, ToolCall, TraceCase, TraceEvent, UsageEvidence
 
 __all__ = [
@@ -107,6 +108,21 @@ class SupervisionBatch:
     search_episode_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class ReadSpan:
+    file: str
+    start_line: int
+    end_line: int
+
+
+@dataclass(frozen=True, slots=True)
+class PendingFunction:
+    file: str
+    function: str
+    producer_anchor: int
+    read_event_index: int
+
+
 def is_search_event(event: TraceEvent) -> bool:
     """Return whether an assistant event contains at least one search call."""
     if event.role.lower() in {"system", "user", "tool"}:
@@ -184,7 +200,9 @@ def parse_episode_candidates(episode: SearchEpisode, repo: str) -> tuple[Candida
     return tuple(by_file.values())
 
 
-def supervise_search_episodes(case: TraceCase) -> SupervisionBatch:
+def supervise_search_episodes(
+    case: TraceCase, *, grounder: FunctionGrounder | None = None
+) -> SupervisionBatch:
     """Build gold and weak candidates from deterministic later-use evidence."""
     discovery = find_search_episodes(case.events)
     episodes = tuple(
@@ -193,7 +211,61 @@ def supervise_search_episodes(case: TraceCase) -> SupervisionBatch:
     )
     evidence: list[list[UsageEvidence]] = [[] for _ in episodes]
 
-    for event in case.events:
+    if grounder is None:
+        _collect_legacy_evidence(case.events, episodes, evidence)
+        _add_final_answer_function_evidence(case.events, episodes, evidence)
+    else:
+        _collect_grounded_evidence(case.events, episodes, evidence, grounder)
+
+    skipped = list(discovery.skip_reasons)
+    supervised: list[SupervisedEpisode] = []
+    for episode, items in zip(episodes, evidence, strict=True):
+        if not episode.candidates:
+            skipped.append("no_candidates")
+            continue
+        if not items:
+            skipped.append("no_usage_evidence")
+            continue
+        gold_files = {item.file for item in items}
+        answer = tuple(
+            CodeLocation(
+                candidate.file,
+                tuple(
+                    dict.fromkeys(
+                        function
+                        for item in items
+                        if item.file == candidate.file
+                        for function in item.functions
+                    )
+                ),
+            )
+            for candidate in episode.candidates
+            if candidate.file in gold_files
+        )
+        candidates = tuple(
+            CodeLocation(candidate.file, candidate.functions if grounder is None else ())
+            for candidate in episode.candidates
+            if candidate.file not in gold_files
+        )
+        supervised.append(SupervisedEpisode(episode, answer, candidates, tuple(items)))
+
+    deduplicated: dict[tuple[object, ...], SupervisedEpisode] = {}
+    for episode in supervised:
+        signature = _episode_signature(episode)
+        if signature in deduplicated:
+            skipped.append("duplicate_episode")
+        deduplicated[signature] = episode
+    kept = tuple(sorted(deduplicated.values(), key=lambda item: item.episode.anchor_event))
+    return SupervisionBatch(kept, tuple(skipped), len(discovery.episodes))
+
+
+def _collect_legacy_evidence(
+    events: Sequence[TraceEvent],
+    episodes: Sequence[SearchEpisode],
+    evidence: list[list[UsageEvidence]],
+) -> None:
+    """Preserve the pre-grounding supervision behavior for optional callers."""
+    for event in events:
         kind = _usage_kind(event)
         if kind is None and (event.role.lower() != "assistant" or bool(_event_calls(event))):
             continue
@@ -223,48 +295,85 @@ def supervise_search_episodes(case: TraceCase) -> SupervisionBatch:
             if item not in evidence[position]:
                 evidence[position].append(item)
 
-    _add_final_answer_function_evidence(case.events, episodes, evidence)
 
-    skipped = list(discovery.skip_reasons)
-    supervised: list[SupervisedEpisode] = []
-    for episode, items in zip(episodes, evidence, strict=True):
-        if not episode.candidates:
-            skipped.append("no_candidates")
+def _collect_grounded_evidence(
+    events: Sequence[TraceEvent],
+    episodes: Sequence[SearchEpisode],
+    evidence: list[list[UsageEvidence]],
+    grounder: FunctionGrounder,
+) -> None:
+    """Collect file evidence and confirm only functions read before later use."""
+    pending: list[PendingFunction] = []
+    positions = {episode.anchor_event: position for position, episode in enumerate(episodes)}
+
+    for event in events:
+        kind = _usage_kind(event)
+        if kind is None and (event.role.lower() != "assistant" or bool(_event_calls(event))):
             continue
-        if not items:
-            skipped.append("no_usage_evidence")
+        prior = [
+            (position, episode)
+            for position, episode in enumerate(episodes)
+            if episode.anchor_event < event.index and episode.candidates
+        ]
+        if not prior:
             continue
-        gold_files = {item.file for item in items}
-        answer = tuple(
-            CodeLocation(
-                candidate.file,
-                tuple(
-                    dict.fromkeys(
-                        function
-                        for item in items
-                        if item.file == candidate.file
-                        for function in item.functions
-                    )
-                ),
+        latest: dict[str, tuple[int, CandidateLocation]] = {}
+        for position, episode in prior:
+            for candidate in episode.candidates:
+                latest[candidate.file] = (position, candidate)
+
+        action = _event_action(event)
+        matched = _match_candidate(action, [item[1] for item in latest.values()])
+        if kind is None:
+            matched = tuple(
+                candidate for candidate in matched if _is_qualified_reference(action, candidate)
             )
-            for candidate in episode.candidates
-            if candidate.file in gold_files
-        )
-        candidates = tuple(
-            CodeLocation(candidate.file, candidate.functions)
-            for candidate in episode.candidates
-            if candidate.file not in gold_files
-        )
-        supervised.append(SupervisedEpisode(episode, answer, candidates, tuple(items)))
+            kind = "referenced"
+        read_span = _read_span(event) if kind == "opened" else None
 
-    deduplicated: dict[tuple[object, ...], SupervisedEpisode] = {}
-    for episode in supervised:
-        signature = _episode_signature(episode)
-        if signature in deduplicated:
-            skipped.append("duplicate_episode")
-        deduplicated[signature] = episode
-    kept = tuple(sorted(deduplicated.values(), key=lambda item: item.episode.anchor_event))
-    return SupervisionBatch(kept, tuple(skipped), len(discovery.episodes))
+        for candidate in matched:
+            position, owned = latest[candidate.file]
+            confirmed = _confirmed_pending_functions(
+                event,
+                kind,
+                owned.file,
+                episodes[position].anchor_event,
+                pending,
+                read_span,
+                grounder,
+            )
+            item = UsageEvidence(owned.file, confirmed, event.index, kind)
+            if item not in evidence[position]:
+                evidence[position].append(item)
+
+            if read_span is not None and read_span.file == owned.file:
+                for function in grounder.functions_in_range(
+                    owned.file, read_span.start_line, read_span.end_line
+                ):
+                    candidate_function = PendingFunction(
+                        owned.file, function, episodes[position].anchor_event, event.index
+                    )
+                    if candidate_function not in pending:
+                        pending.append(candidate_function)
+
+    final = _final_answer(events)
+    if final is None or not _FINAL_POSITIVE.search(final[1]):
+        return
+    final_event, text = final
+    for item in pending:
+        position = positions[item.producer_anchor]
+        latest = _latest_producer(episodes, item.file, final_event.index)
+        if latest is None or latest[0] != position:
+            continue
+        if not _mentions_exact_file(text, item.file):
+            continue
+        if not _is_positive_function_mention(text, item.function):
+            continue
+        functions = grounder.existing_functions(item.file, (item.function,))
+        if functions:
+            evidence[position].append(
+                UsageEvidence(item.file, functions, final_event.index, "final_answer")
+            )
 
 
 def _add_final_answer_function_evidence(
@@ -432,6 +541,117 @@ def _is_positive_function_mention(text: str, function: str) -> bool:
     )
 
 
+def _latest_producer(
+    episodes: Sequence[SearchEpisode], file: str, before: int
+) -> tuple[int, CandidateLocation] | None:
+    """Return the latest search episode that produced ``file`` before an event."""
+    latest: tuple[int, CandidateLocation] | None = None
+    for position, episode in enumerate(episodes):
+        if episode.anchor_event >= before:
+            continue
+        for candidate in episode.candidates:
+            if candidate.file == file:
+                latest = position, candidate
+    return latest
+
+
+def _confirmed_pending_functions(
+    event: TraceEvent,
+    kind: str,
+    file: str,
+    producer_anchor: int,
+    pending: Sequence[PendingFunction],
+    read_span: ReadSpan | None,
+    grounder: FunctionGrounder,
+) -> tuple[str, ...]:
+    """Confirm functions from an earlier read using this later agent action."""
+    eligible = [
+        item
+        for item in pending
+        if item.file == file
+        and item.producer_anchor == producer_anchor
+        and item.read_event_index < event.index
+    ]
+    if not eligible:
+        return ()
+
+    names: set[str]
+    if read_span is not None and read_span.file == file:
+        names = set(grounder.functions_in_range(file, read_span.start_line, read_span.end_line))
+    else:
+        text = _event_action(event)
+        if kind == "edited":
+            text = "\n".join((text, *_edit_bodies(event)))
+        names = {
+            item.function
+            for item in eligible
+            if re.search(rf"(?<![\w$]){re.escape(item.function)}(?![\w$])", text)
+        }
+
+    requested = [item.function for item in eligible if item.function in names]
+    return grounder.existing_functions(file, requested)
+
+
+def _read_span(event: TraceEvent) -> ReadSpan | None:
+    """Parse one unambiguous Java source range from a read action."""
+    raw_actions = [*(call.arguments or "" for call in _event_calls(event))]
+    if event.tool_input:
+        raw_actions.append(event.tool_input)
+
+    shell_commands: list[str] = []
+    for raw in dict.fromkeys(raw_actions):
+        data = _action_mapping(raw)
+        if data:
+            path = data.get("path")
+            value = data.get("view_range")
+            if (
+                isinstance(path, str)
+                and isinstance(value, Sequence)
+                and not isinstance(value, str)
+                and len(value) == 2
+                and all(isinstance(item, int) for item in value)
+            ):
+                file = _normalize_java_path(path)
+                start, end = int(value[0]), int(value[1])
+                if file and _is_production_java(file) and 0 < start <= end:
+                    return ReadSpan(file, start, end)
+            shell_commands.extend(
+                value for key in _COMMAND_KEYS if isinstance((value := data.get(key)), str)
+            )
+        else:
+            shell_commands.append(raw)
+
+    for command in shell_commands:
+        span = _sed_read_span(command)
+        if span is not None:
+            return span
+    return None
+
+
+def _sed_read_span(command: str) -> ReadSpan | None:
+    """Parse direct ``sed -n N[,M]p FILE`` reads without evaluating shell syntax."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if not tokens or tokens[0].lower() != "sed":
+        return None
+
+    ranges = [match for token in tokens[1:] if (match := re.fullmatch(r"(\d+)(?:,(\d+))?p", token))]
+    files = tuple(
+        dict.fromkeys(
+            file
+            for token in tokens[1:]
+            if (file := _normalize_java_path(token)) and _is_production_java(file)
+        )
+    )
+    if len(ranges) != 1 or len(files) != 1:
+        return None
+    start = int(ranges[0].group(1))
+    end = int(ranges[0].group(2) or start)
+    return ReadSpan(files[0], start, end) if 0 < start <= end else None
+
+
 def _usage_kind(event: TraceEvent) -> str | None:
     """Classify a later assistant action as opened, searched, or edited."""
     if event.role.lower() != "assistant":
@@ -439,7 +659,7 @@ def _usage_kind(event: TraceEvent) -> str | None:
     operation = _action_operation(event)
     if operation in _EDIT_ACTIONS:
         return "edited"
-    if operation in _OPEN_ACTIONS:
+    if operation in _OPEN_ACTIONS or _read_span(event) is not None:
         return "opened"
     calls = _event_calls(event)
     if any(_is_search_call(call) for call in calls):
