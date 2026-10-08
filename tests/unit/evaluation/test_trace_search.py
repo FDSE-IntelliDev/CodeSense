@@ -4,6 +4,7 @@ from evaluation.trace_search import (
     SearchEpisode,
     extract_trace_answer,
     find_search_episodes,
+    is_search_event,
     parse_episode_candidates,
     supervise_search_episodes,
 )
@@ -101,6 +102,18 @@ def test_find_search_episodes_falls_back_to_contiguous_tool_result() -> None:
     assert len(found.episodes) == 1
     assert [event.index for event in found.episodes[0].result_events] == [2]
     assert [event.index for event in found.episodes[0].context_events] == [0, 1]
+
+
+def test_search_command_recognizes_chained_source_searches_not_log_pipes() -> None:
+    def bash(action: str) -> TraceEvent:
+        return TraceEvent(0, "assistant", "", "bash", action, None)
+
+    assert is_search_event(bash("cd /workspace/repo && grep -R Retry src/main/java"))
+    assert is_search_event(bash("cd /workspace/repo; find src/main/java -name '*.java'"))
+    assert is_search_event(bash('{"command":"cd /workspace/repo && rg PageRequest src/main/java"}'))
+    assert is_search_event(bash("{'command': 'cd /workspace/repo || grep Retry src/main/java'}"))
+    assert not is_search_event(bash("mvn test | grep ERROR"))
+    assert not is_search_event(bash("'cd /workspace/repo && grep \"unterminated"))
 
 
 def _episode_with_output(output: str) -> SearchEpisode:

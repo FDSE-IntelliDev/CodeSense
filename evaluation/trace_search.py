@@ -618,11 +618,7 @@ def _contains_search_command(action: str) -> bool:
         if len(candidate) >= 2 and candidate[0] == candidate[-1] == "'":
             pending.append(candidate[1:-1])
             continue
-        try:
-            command = shlex.split(candidate)[0].lower()
-        except (ValueError, IndexError):
-            command = ""
-        if command in {"find", "grep", "rg"}:
+        if _has_search_segment(candidate):
             return True
         parsed = _parse_action(candidate)
         if isinstance(parsed, str):
@@ -631,6 +627,30 @@ def _contains_search_command(action: str) -> bool:
             pending.extend(
                 value for key in _COMMAND_KEYS if isinstance((value := parsed.get(key)), str)
             )
+    return False
+
+
+def _has_search_segment(command: str) -> bool:
+    """Recognize source searches at shell starts, excluding pipe filters."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        return False
+
+    at_start = True
+    for token in tokens:
+        lowered = token.lower()
+        if at_start:
+            if lowered in {"find", "grep", "rg"}:
+                return True
+            at_start = False
+        if token in {"&&", "||", ";"}:
+            at_start = True
+        elif token == "|":
+            at_start = False
     return False
 
 
