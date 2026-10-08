@@ -30,6 +30,7 @@ with suppress(ValueError):
 sys.path.insert(0, str(_ROOT))
 
 from evaluation.answer_cleaning import clean_record  # noqa: E402
+from evaluation.function_grounding import FunctionGrounder  # noqa: E402
 from evaluation.models import TraceCase  # noqa: E402
 from evaluation.query_mining import (  # noqa: E402
     QueryGenerator,
@@ -109,7 +110,7 @@ def _run_cases(
     dry_run: bool,
 ) -> dict[str, object]:
     processed = written = search_episodes = eligible_episodes = 0
-    repo_roots: dict[tuple[str, str], Path] = {}
+    repo_states: dict[tuple[str, str], tuple[Path | None, FunctionGrounder | None]] = {}
     skip_reasons: Counter[str] = Counter()
     with output_path.open("w", encoding="utf-8") as output:
         for case in cases:
@@ -120,9 +121,15 @@ def _run_cases(
             else:
                 if generator is None:
                     raise ValueError("generator is required unless DRY_RUN is true")
-                batch = mine_queries(case, generator, prompt_version=prompt_version)
+                repo_root, grounder = _grounding_for_case(case, repo_states, skip_reasons)
+                batch = mine_queries(
+                    case,
+                    generator,
+                    prompt_version=prompt_version,
+                    grounder=grounder,
+                )
                 rows = [query.to_dict() for query in batch.queries]
-                rows = _clean_rows(rows, repo_roots, skip_reasons)
+                rows = _clean_rows(rows, repo_root)
                 search_count = batch.search_episode_count
                 eligible_count = batch.eligible_episode_count
                 reasons = batch.skip_reasons
@@ -142,36 +149,34 @@ def _run_cases(
     }
 
 
-def _clean_rows(
-    rows: list[dict[str, object]],
-    repo_roots: dict[tuple[str, str], Path],
+def _grounding_for_case(
+    case: TraceCase,
+    repo_states: dict[tuple[str, str], tuple[Path | None, FunctionGrounder | None]],
     skip_reasons: Counter[str],
-) -> list[dict[str, object]]:
-    """Annotate answer existence in mined rows, resolving each repo once.
+) -> tuple[Path | None, FunctionGrounder | None]:
+    """Resolve and cache one pinned repository before query supervision."""
+    repo = str(getattr(case, "repo", "") or "")
+    commit = getattr(case, "base_commit", None)
+    if not repo or not commit:
+        return None, None
+    key = repo, str(commit)
+    if key in repo_states:
+        return repo_states[key]
+    try:
+        root = resolve_repo(*key)
+        state = root, FunctionGrounder(root)
+    except Exception as exc:  # noqa: BLE001 -- one repo must not stop mining
+        skip_reasons[f"repo_resolve_failed:{type(exc).__name__}"] += 1
+        state = None, None
+    repo_states[key] = state
+    return state
 
-    A row without a repo/base_commit cannot be pinned to a revision, so it is
-    written through untouched. A resolve failure degrades to "no annotation"
-    for that repository rather than aborting the whole mining run.
-    """
-    cleaned: list[dict[str, object]] = []
-    for row in rows:
-        repo = str(row.get("repo") or "")
-        commit = row.get("base_commit")
-        if not repo or not commit:
-            cleaned.append(row)
-            continue
-        key = (repo, str(commit))
-        root = repo_roots.get(key)
-        if root is None:
-            try:
-                root = resolve_repo(repo, str(commit))
-            except Exception as exc:  # noqa: BLE001 -- one repo must not stop mining
-                skip_reasons[f"repo_resolve_failed:{type(exc).__name__}"] += 1
-                cleaned.append(row)
-                continue
-            repo_roots[key] = root
-        cleaned.append(clean_record(row, root))
-    return cleaned
+
+def _clean_rows(rows: list[dict[str, object]], repo_root: Path | None) -> list[dict[str, object]]:
+    """Annotate answers with the same pinned revision used for grounding."""
+    if repo_root is None:
+        return rows
+    return [clean_record(row, repo_root) for row in rows]
 
 
 if __name__ == "__main__":

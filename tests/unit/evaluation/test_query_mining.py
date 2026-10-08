@@ -1,8 +1,10 @@
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+import evaluation.query_mining as query_mining
 from evaluation.models import CodeLocation, ToolCall, TraceCase, TraceEvent
 from evaluation.query_mining import (
     MiningBatch,
@@ -140,6 +142,24 @@ def test_mine_queries_propagates_base_commit_from_the_trace() -> None:
     )
 
     assert batch.queries[0].base_commit == "deadbeefcafe"
+
+
+@pytest.mark.parametrize("grounder", [None, object()])
+def test_mine_queries_forwards_optional_grounder(
+    grounder: object | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received: list[object | None] = []
+
+    def supervise(case: TraceCase, *, grounder: object | None = None) -> object:
+        received.append(grounder)
+        return SimpleNamespace(episodes=(), skip_reasons=(), search_episode_count=0)
+
+    monkeypatch.setattr(query_mining, "supervise_search_episodes", supervise)
+
+    batch = mine_queries(_case(), _Generator(), grounder=grounder)
+
+    assert batch.queries == ()
+    assert received == [grounder]
 
 
 def test_mine_queries_returns_one_row_per_supervised_episode() -> None:

@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from evaluation.function_grounding import FunctionGrounder
 from evaluation.models import PreparedQuery, TraceCase, TraceEvent
 from evaluation.trace_search import (
     SupervisedEpisode,
@@ -141,9 +142,10 @@ def mine_queries(
     generator: QueryGenerator,
     *,
     prompt_version: str = "trace-search-v3",
+    grounder: FunctionGrounder | None = None,
 ) -> MiningBatch:
     """Generate one query per supervised episode and isolate episode failures."""
-    supervision = supervise_search_episodes(case)
+    supervision = supervise_search_episodes(case, grounder=grounder)
     trace_answer = extract_trace_answer(case)
     queries: list[PreparedQuery] = []
     skipped = list(supervision.skip_reasons)

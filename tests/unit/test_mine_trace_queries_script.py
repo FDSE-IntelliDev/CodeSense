@@ -187,3 +187,141 @@ def test_run_cases_annotates_answer_existence_in_the_pinned_revision(
     assert location["file_exist"] is True
     assert location["function_exist"] == {"value": True, "unquote": False}
     assert summary["written_queries"] == 1
+
+
+def test_run_cases_reuses_repo_and_grounder_before_mining(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script()
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    resolve_calls: list[tuple[str, str]] = []
+    grounder_calls: list[Path] = []
+    received_grounders: list[object] = []
+    cleaned_roots: list[Path] = []
+    sentinel = object()
+
+    def resolve(repo: str, commit: str) -> Path:
+        resolve_calls.append((repo, commit))
+        return repo_root
+
+    def make_grounder(root: Path) -> object:
+        grounder_calls.append(root)
+        return sentinel
+
+    def mine(*args: object, **kwargs: object) -> object:
+        received_grounders.append(kwargs["grounder"])
+        row = {"repo": "owner/repo", "base_commit": "abc", "answer": []}
+        query = SimpleNamespace(to_dict=lambda: dict(row))
+        return SimpleNamespace(
+            queries=(query,),
+            skip_reasons=(),
+            search_episode_count=1,
+            eligible_episode_count=1,
+        )
+
+    def clean(row: dict[str, object], root: Path) -> dict[str, object]:
+        cleaned_roots.append(root)
+        return row
+
+    monkeypatch.setattr(module, "resolve_repo", resolve)
+    monkeypatch.setattr(module, "FunctionGrounder", make_grounder)
+    monkeypatch.setattr(module, "mine_queries", mine)
+    monkeypatch.setattr(module, "clean_record", clean)
+    cases = tuple(SimpleNamespace(repo="owner/repo", base_commit="abc") for _index in range(2))
+
+    module._run_cases(
+        cases,
+        object(),
+        tmp_path / "queries.jsonl",
+        limit=0,
+        prompt_version="trace-search-v3",
+        dry_run=False,
+    )
+
+    assert resolve_calls == [("owner/repo", "abc")]
+    assert grounder_calls == [repo_root]
+    assert received_grounders == [sentinel, sentinel]
+    assert cleaned_roots == [repo_root, repo_root]
+
+
+def test_run_cases_caches_repo_failure_and_continues_without_grounder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script()
+    resolve_calls = 0
+    received_grounders: list[object | None] = []
+
+    def fail_resolve(*args: object, **kwargs: object) -> Path:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        raise RuntimeError("offline")
+
+    def mine(*args: object, **kwargs: object) -> object:
+        received_grounders.append(kwargs["grounder"])
+        return SimpleNamespace(
+            queries=(),
+            skip_reasons=(),
+            search_episode_count=0,
+            eligible_episode_count=0,
+        )
+
+    monkeypatch.setattr(module, "resolve_repo", fail_resolve)
+    monkeypatch.setattr(module, "mine_queries", mine)
+    cases = tuple(SimpleNamespace(repo="owner/repo", base_commit="abc") for _index in range(2))
+
+    summary = module._run_cases(
+        cases,
+        object(),
+        tmp_path / "queries.jsonl",
+        limit=0,
+        prompt_version="trace-search-v3",
+        dry_run=False,
+    )
+
+    assert resolve_calls == 1
+    assert received_grounders == [None, None]
+    assert summary["skipped"] == {"repo_resolve_failed:RuntimeError": 1}
+
+
+def test_run_cases_without_commit_and_dry_run_never_resolve_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script()
+
+    def unexpected_resolve(*args: object, **kwargs: object) -> Path:
+        raise AssertionError("resolve_repo must not be called")
+
+    received_grounders: list[object | None] = []
+
+    def mine(*args: object, **kwargs: object) -> object:
+        received_grounders.append(kwargs["grounder"])
+        return SimpleNamespace(
+            queries=(),
+            skip_reasons=(),
+            search_episode_count=0,
+            eligible_episode_count=0,
+        )
+
+    monkeypatch.setattr(module, "resolve_repo", unexpected_resolve)
+    monkeypatch.setattr(module, "mine_queries", mine)
+    module._run_cases(
+        (SimpleNamespace(repo="owner/repo", base_commit=None),),
+        object(),
+        tmp_path / "no-commit.jsonl",
+        limit=0,
+        prompt_version="trace-search-v3",
+        dry_run=False,
+    )
+
+    monkeypatch.setattr(module, "_prompt_rows", lambda *args: ([], 0, 0, ()))
+    module._run_cases(
+        (SimpleNamespace(repo="owner/repo", base_commit="abc"),),
+        None,
+        tmp_path / "dry-run.jsonl",
+        limit=0,
+        prompt_version="trace-search-v3",
+        dry_run=True,
+    )
+
+    assert received_grounders == [None]
