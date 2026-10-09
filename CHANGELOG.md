@@ -1,5 +1,20 @@
 # CodeSense Changelog
 
+## 2026-10-09 — Trace benchmark 函数级 AST 接地
+
+- Open-SWE trace 的文件级 gold / candidate 规则保持不变；函数 gold 改为严格要求“搜索返回
+  文件 → 后续精确范围读取 → base-commit Java AST 映射 → 更后续独立使用确认”，搜索结果
+  自带的行号、声明文本和单次读取均不能直接产生函数答案。
+- 精确读取支持结构化 `view_range` 与直接 `sed -n 'N[,M]p' FILE`；范围内函数先作为内部
+  pending 候选，只有后续搜索、再次精确读取、限定文件的引用、编辑或正向最终回答确实使用
+  时才提升，且再次校验函数存在于 base commit。新搜索再次返回同一文件后，旧 producer
+  的 pending 不再吸收后续证据。
+- query mining 在生成 query 前按 `(repo, base_commit)` 解析并缓存仓库与 AST grounder，答案
+  存在性标注复用同一 checkout；缺少 commit 或解析失败时降级为原文件级监督，不改变 query
+  prompt、JSONL 主 schema、viewer、evaluator 或 CodeSense 搜索流程。
+- shell 搜索事件新增识别 `cd ... &&`、`||`、`;` 后的 `find` / `grep` / `rg`，但仍排除
+  `mvn test | grep ERROR` 一类日志管道。
+
 ## 2026-10-06 — Evaluation query 范围选择
 
 - `scripts/evaluation.py` 新增手动配置的 `RUN_ONLY` / `QUERY_LIST` 和
