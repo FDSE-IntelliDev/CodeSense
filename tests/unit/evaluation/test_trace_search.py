@@ -397,6 +397,38 @@ def test_strict_grounding_requires_precise_read_after_search_result(
     assert episode.answer == (CodeLocation("src/main/java/Foo.java", ()),)
 
 
+def test_strict_file_only_fallback_never_uses_legacy_function_inference() -> None:
+    events = (
+        *_foo_search("src/main/java/Foo.java:3: public void alpha() {"),
+        _foo_view(3, 5),
+        TraceEvent(3, "assistant", "src/main/java/Foo.java Foo.alpha is relevant."),
+    )
+
+    episode = supervise_search_episodes(_trace_case(events), strict_functions=True).episodes[0]
+
+    assert episode.answer == (CodeLocation("src/main/java/Foo.java", ()),)
+
+
+def test_precise_sed_is_file_evidence_only_in_strict_mode() -> None:
+    events = (
+        *_foo_search(),
+        TraceEvent(
+            2,
+            "assistant",
+            "",
+            "bash",
+            "sed -n '3,5p' src/main/java/Foo.java",
+            None,
+        ),
+    )
+    case = _trace_case(events)
+
+    assert supervise_search_episodes(case).episodes == ()
+    assert supervise_search_episodes(case, strict_functions=True).episodes[0].answer == (
+        CodeLocation("src/main/java/Foo.java", ()),
+    )
+
+
 def test_strict_grounding_does_not_let_one_view_confirm_itself(tmp_path: Path) -> None:
     events = (*_foo_search(), _foo_view(3, 5))
 
@@ -437,6 +469,53 @@ def test_strict_grounding_accepts_unique_basename_with_pending_function(
     ).episodes[0]
 
     assert episode.answer == (CodeLocation("src/main/java/Foo.java", ("alpha",)),)
+
+
+def test_strict_grounding_accepts_unambiguous_later_function_search(
+    tmp_path: Path,
+) -> None:
+    events = (
+        *_foo_search(),
+        _foo_view(3, 5),
+        TraceEvent(3, "assistant", "", "bash", "rg alpha src/main/java", None),
+    )
+
+    episode = supervise_search_episodes(
+        _trace_case(events), grounder=_strict_grounder(tmp_path)
+    ).episodes[0]
+
+    assert episode.answer == (CodeLocation("src/main/java/Foo.java", ("alpha",)),)
+
+
+def test_strict_grounding_rejects_ambiguous_later_function_search(
+    tmp_path: Path,
+) -> None:
+    grounder = _strict_grounder(tmp_path)
+    bar = tmp_path / "src/main/java/Bar.java"
+    bar.write_text(
+        "public final class Bar {\n    public void alpha() {}\n}\n",
+        encoding="utf-8",
+    )
+    events = (
+        *_foo_search("src/main/java/Foo.java\nsrc/main/java/Bar.java"),
+        _foo_view(3, 5),
+        TraceEvent(
+            3,
+            "assistant",
+            "",
+            "str_replace_editor",
+            '{"command":"view","path":"src/main/java/Bar.java","view_range":[2,2]}',
+            None,
+        ),
+        TraceEvent(4, "assistant", "", "bash", "rg alpha src/main/java", None),
+    )
+
+    episode = supervise_search_episodes(_trace_case(events), grounder=grounder).episodes[0]
+
+    assert episode.answer == (
+        CodeLocation("src/main/java/Foo.java", ()),
+        CodeLocation("src/main/java/Bar.java", ()),
+    )
 
 
 def test_strict_grounding_keeps_only_used_functions_from_wide_range(
@@ -516,6 +595,22 @@ def test_strict_grounding_parses_sed_ranges_and_single_lines(tmp_path: Path) -> 
         assert episode.answer == (CodeLocation("src/main/java/Foo.java", ("alpha",)),)
 
 
+def test_strict_grounding_rejects_sed_range_without_quiet_flag() -> None:
+    events = (
+        *_foo_search(),
+        TraceEvent(
+            2,
+            "assistant",
+            "",
+            "bash",
+            "sed '3p' src/main/java/Foo.java",
+            None,
+        ),
+    )
+
+    assert supervise_search_episodes(_trace_case(events), strict_functions=True).episodes == ()
+
+
 def test_strict_grounding_edit_confirms_only_existing_pending_function(
     tmp_path: Path,
 ) -> None:
@@ -576,6 +671,50 @@ def test_strict_grounding_final_answer_confirms_only_pending_existing_function(
     ).episodes[0]
 
     assert episode.answer == (CodeLocation("src/main/java/Foo.java", ("alpha",)),)
+
+
+def test_strict_grounding_deduplicates_final_evidence_after_repeated_reads(
+    tmp_path: Path,
+) -> None:
+    events = (
+        *_foo_search(),
+        _foo_view(3, 5),
+        _foo_view(3, 5, index=3),
+        _finish_event("Changed src/main/java/Foo.java alpha to fix the behavior.", index=4),
+    )
+
+    episode = supervise_search_episodes(
+        _trace_case(events), grounder=_strict_grounder(tmp_path)
+    ).episodes[0]
+
+    assert sum(item.kind == "final_answer" for item in episode.usage_evidence) == 1
+
+
+def test_strict_grounding_tracks_same_event_search_producers_by_position(
+    tmp_path: Path,
+) -> None:
+    events = (
+        TraceEvent(
+            0,
+            "assistant",
+            "",
+            tool_calls=(
+                ToolCall("foo", "rg", "rg Foo src/main/java"),
+                ToolCall("bar", "rg", "rg Bar src/main/java"),
+            ),
+        ),
+        TraceEvent(1, "tool", "", tool_output="src/main/java/Foo.java", tool_call_id="foo"),
+        TraceEvent(2, "tool", "", tool_output="src/main/java/Bar.java", tool_call_id="bar"),
+        _foo_view(3, 5, index=3),
+        _finish_event("Changed src/main/java/Foo.java alpha to fix the behavior.", index=4),
+    )
+
+    episodes = supervise_search_episodes(
+        _trace_case(events), grounder=_strict_grounder(tmp_path)
+    ).episodes
+
+    assert len(episodes) == 1
+    assert episodes[0].answer == (CodeLocation("src/main/java/Foo.java", ("alpha",)),)
 
 
 def test_gold_files_are_removed_from_candidate_answers() -> None:

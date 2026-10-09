@@ -79,7 +79,7 @@ def main() -> int:
 def _prompt_rows(
     case: TraceCase, prompt_version: str
 ) -> tuple[list[dict[str, object]], int, int, tuple[str, ...]]:
-    supervision = supervise_search_episodes(case)
+    supervision = supervise_search_episodes(case, strict_functions=True)
     rows = [
         {
             "type": "prompt",
@@ -164,10 +164,16 @@ def _grounding_for_case(
         return repo_states[key]
     try:
         root = resolve_repo(*key)
-        state = root, FunctionGrounder(root)
     except Exception as exc:  # noqa: BLE001 -- one repo must not stop mining
         skip_reasons[f"repo_resolve_failed:{type(exc).__name__}"] += 1
         state = None, None
+    else:
+        try:
+            grounder = FunctionGrounder(root)
+        except Exception as exc:  # noqa: BLE001 -- preserve the resolved revision
+            skip_reasons[f"grounder_init_failed:{type(exc).__name__}"] += 1
+            grounder = None
+        state = root, grounder
     repo_states[key] = state
     return state
 

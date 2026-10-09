@@ -145,7 +145,7 @@ def mine_queries(
     grounder: FunctionGrounder | None = None,
 ) -> MiningBatch:
     """Generate one query per supervised episode and isolate episode failures."""
-    supervision = supervise_search_episodes(case, grounder=grounder)
+    supervision = supervise_search_episodes(case, grounder=grounder, strict_functions=True)
     trace_answer = extract_trace_answer(case)
     queries: list[PreparedQuery] = []
     skipped = list(supervision.skip_reasons)

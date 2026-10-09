@@ -148,10 +148,15 @@ def test_mine_queries_propagates_base_commit_from_the_trace() -> None:
 def test_mine_queries_forwards_optional_grounder(
     grounder: object | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    received: list[object | None] = []
+    received: list[tuple[object | None, bool]] = []
 
-    def supervise(case: TraceCase, *, grounder: object | None = None) -> object:
-        received.append(grounder)
+    def supervise(
+        case: TraceCase,
+        *,
+        grounder: object | None = None,
+        strict_functions: bool = False,
+    ) -> object:
+        received.append((grounder, strict_functions))
         return SimpleNamespace(episodes=(), skip_reasons=(), search_episode_count=0)
 
     monkeypatch.setattr(query_mining, "supervise_search_episodes", supervise)
@@ -159,7 +164,7 @@ def test_mine_queries_forwards_optional_grounder(
     batch = mine_queries(_case(), _Generator(), grounder=grounder)
 
     assert batch.queries == ()
-    assert received == [grounder]
+    assert received == [(grounder, True)]
 
 
 def test_mine_queries_returns_one_row_per_supervised_episode() -> None:

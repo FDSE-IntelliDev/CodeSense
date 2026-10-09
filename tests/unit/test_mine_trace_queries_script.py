@@ -111,7 +111,13 @@ def test_prompt_rows_returns_one_row_per_eligible_episode(
         skip_reasons=("no_usage_evidence",),
     )
     case = SimpleNamespace(repo="owner/repo", trajectory_id="trace-1")
-    monkeypatch.setattr(module, "supervise_search_episodes", lambda case: supervision)
+    strict_modes: list[bool] = []
+
+    def supervise(case: object, *, strict_functions: bool = False) -> object:
+        strict_modes.append(strict_functions)
+        return supervision
+
+    monkeypatch.setattr(module, "supervise_search_episodes", supervise)
     monkeypatch.setattr(module, "build_prompt", lambda *args, **kwargs: "PROMPT")
 
     rows, search_count, eligible_count, reasons = module._prompt_rows(case, "trace-search-v2")
@@ -132,6 +138,7 @@ def test_prompt_rows_returns_one_row_per_eligible_episode(
         1,
         ("no_usage_evidence",),
     )
+    assert strict_modes == [True]
 
 
 def test_run_cases_annotates_answer_existence_in_the_pinned_revision(
@@ -282,6 +289,52 @@ def test_run_cases_caches_repo_failure_and_continues_without_grounder(
     assert resolve_calls == 1
     assert received_grounders == [None, None]
     assert summary["skipped"] == {"repo_resolve_failed:RuntimeError": 1}
+
+
+def test_run_cases_keeps_resolved_root_when_grounder_initialization_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script()
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    cleaned_roots: list[Path] = []
+    received_grounders: list[object | None] = []
+
+    monkeypatch.setattr(module, "resolve_repo", lambda *args: repo_root)
+
+    def fail_grounder(root: Path) -> object:
+        raise RuntimeError("scanner unavailable")
+
+    def mine(*args: object, **kwargs: object) -> object:
+        received_grounders.append(kwargs["grounder"])
+        row = {"repo": "owner/repo", "base_commit": "abc", "answer": []}
+        return SimpleNamespace(
+            queries=(SimpleNamespace(to_dict=lambda: dict(row)),),
+            skip_reasons=(),
+            search_episode_count=1,
+            eligible_episode_count=1,
+        )
+
+    def clean(row: dict[str, object], root: Path) -> dict[str, object]:
+        cleaned_roots.append(root)
+        return row
+
+    monkeypatch.setattr(module, "FunctionGrounder", fail_grounder)
+    monkeypatch.setattr(module, "mine_queries", mine)
+    monkeypatch.setattr(module, "clean_record", clean)
+
+    summary = module._run_cases(
+        (SimpleNamespace(repo="owner/repo", base_commit="abc"),),
+        object(),
+        tmp_path / "queries.jsonl",
+        limit=0,
+        prompt_version="trace-search-v3",
+        dry_run=False,
+    )
+
+    assert received_grounders == [None]
+    assert cleaned_roots == [repo_root]
+    assert summary["skipped"] == {"grounder_init_failed:RuntimeError": 1}
 
 
 def test_run_cases_without_commit_and_dry_run_never_resolve_repo(

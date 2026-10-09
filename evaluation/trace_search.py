@@ -119,7 +119,7 @@ class ReadSpan:
 class PendingFunction:
     file: str
     function: str
-    producer_anchor: int
+    producer_position: int
     read_event_index: int
 
 
@@ -201,7 +201,10 @@ def parse_episode_candidates(episode: SearchEpisode, repo: str) -> tuple[Candida
 
 
 def supervise_search_episodes(
-    case: TraceCase, *, grounder: FunctionGrounder | None = None
+    case: TraceCase,
+    *,
+    grounder: FunctionGrounder | None = None,
+    strict_functions: bool = False,
 ) -> SupervisionBatch:
     """Build gold and weak candidates from deterministic later-use evidence."""
     discovery = find_search_episodes(case.events)
@@ -211,11 +214,19 @@ def supervise_search_episodes(
     )
     evidence: list[list[UsageEvidence]] = [[] for _ in episodes]
 
-    if grounder is None:
-        _collect_legacy_evidence(case.events, episodes, evidence)
-        _add_final_answer_function_evidence(case.events, episodes, evidence)
-    else:
+    strict = strict_functions or grounder is not None
+    if grounder is not None:
         _collect_grounded_evidence(case.events, episodes, evidence, grounder)
+    else:
+        _collect_legacy_evidence(
+            case.events,
+            episodes,
+            evidence,
+            include_functions=not strict,
+            precise_reads=strict,
+        )
+        if not strict:
+            _add_final_answer_function_evidence(case.events, episodes, evidence)
 
     skipped = list(discovery.skip_reasons)
     supervised: list[SupervisedEpisode] = []
@@ -243,7 +254,7 @@ def supervise_search_episodes(
             if candidate.file in gold_files
         )
         candidates = tuple(
-            CodeLocation(candidate.file, candidate.functions if grounder is None else ())
+            CodeLocation(candidate.file, candidate.functions if not strict else ())
             for candidate in episode.candidates
             if candidate.file not in gold_files
         )
@@ -263,10 +274,13 @@ def _collect_legacy_evidence(
     events: Sequence[TraceEvent],
     episodes: Sequence[SearchEpisode],
     evidence: list[list[UsageEvidence]],
+    *,
+    include_functions: bool,
+    precise_reads: bool,
 ) -> None:
-    """Preserve the pre-grounding supervision behavior for optional callers."""
+    """Collect file evidence with optional legacy function inference."""
     for event in events:
-        kind = _usage_kind(event)
+        kind = _usage_kind(event, precise_reads=precise_reads)
         if kind is None and (event.role.lower() != "assistant" or bool(_event_calls(event))):
             continue
         prior = [
@@ -290,7 +304,7 @@ def _collect_legacy_evidence(
             kind = "referenced"
         for candidate in matched:
             position, owned = latest[candidate.file]
-            functions = _evidenced_functions(event, owned, kind)
+            functions = _evidenced_functions(event, owned, kind) if include_functions else ()
             item = UsageEvidence(owned.file, functions, event.index, kind)
             if item not in evidence[position]:
                 evidence[position].append(item)
@@ -304,10 +318,9 @@ def _collect_grounded_evidence(
 ) -> None:
     """Collect file evidence and confirm only functions read before later use."""
     pending: list[PendingFunction] = []
-    positions = {episode.anchor_event: position for position, episode in enumerate(episodes)}
 
     for event in events:
-        kind = _usage_kind(event)
+        kind = _usage_kind(event, precise_reads=True)
         if kind is None and (event.role.lower() != "assistant" or bool(_event_calls(event))):
             continue
         prior = [
@@ -324,6 +337,15 @@ def _collect_grounded_evidence(
 
         action = _event_action(event)
         matched = _match_candidate(action, [item[1] for item in latest.values()])
+        if kind == "searched":
+            matched = tuple(
+                dict.fromkeys(
+                    (
+                        *matched,
+                        *_pending_search_candidates(action, event.index, latest, pending),
+                    )
+                )
+            )
         if kind is None:
             matched = tuple(
                 candidate
@@ -332,7 +354,7 @@ def _collect_grounded_evidence(
                 or _mentions_pending_function(
                     action,
                     candidate.file,
-                    episodes[latest[candidate.file][0]].anchor_event,
+                    latest[candidate.file][0],
                     event.index,
                     pending,
                 )
@@ -346,7 +368,7 @@ def _collect_grounded_evidence(
                 event,
                 kind,
                 owned.file,
-                episodes[position].anchor_event,
+                position,
                 pending,
                 read_span,
                 grounder,
@@ -360,7 +382,7 @@ def _collect_grounded_evidence(
                     owned.file, read_span.start_line, read_span.end_line
                 ):
                     candidate_function = PendingFunction(
-                        owned.file, function, episodes[position].anchor_event, event.index
+                        owned.file, function, position, event.index
                     )
                     if candidate_function not in pending:
                         pending.append(candidate_function)
@@ -370,7 +392,7 @@ def _collect_grounded_evidence(
         return
     final_event, text = final
     for item in pending:
-        position = positions[item.producer_anchor]
+        position = item.producer_position
         latest = _latest_producer(episodes, item.file, final_event.index)
         if latest is None or latest[0] != position:
             continue
@@ -380,9 +402,9 @@ def _collect_grounded_evidence(
             continue
         functions = grounder.existing_functions(item.file, (item.function,))
         if functions:
-            evidence[position].append(
-                UsageEvidence(item.file, functions, final_event.index, "final_answer")
-            )
+            final_evidence = UsageEvidence(item.file, functions, final_event.index, "final_answer")
+            if final_evidence not in evidence[position]:
+                evidence[position].append(final_evidence)
 
 
 def _add_final_answer_function_evidence(
@@ -568,7 +590,7 @@ def _confirmed_pending_functions(
     event: TraceEvent,
     kind: str,
     file: str,
-    producer_anchor: int,
+    producer_position: int,
     pending: Sequence[PendingFunction],
     read_span: ReadSpan | None,
     grounder: FunctionGrounder,
@@ -578,7 +600,7 @@ def _confirmed_pending_functions(
         item
         for item in pending
         if item.file == file
-        and item.producer_anchor == producer_anchor
+        and item.producer_position == producer_position
         and item.read_event_index < event.index
     ]
     if not eligible:
@@ -604,18 +626,40 @@ def _confirmed_pending_functions(
 def _mentions_pending_function(
     action: str,
     file: str,
-    producer_anchor: int,
+    producer_position: int,
     event_index: int,
     pending: Sequence[PendingFunction],
 ) -> bool:
     """Accept a unique filename reference only when it names an earlier pending function."""
     return any(
         item.file == file
-        and item.producer_anchor == producer_anchor
+        and item.producer_position == producer_position
         and item.read_event_index < event_index
         and re.search(rf"(?<![\w$]){re.escape(item.function)}(?![\w$])", action)
         for item in pending
     )
+
+
+def _pending_search_candidates(
+    action: str,
+    event_index: int,
+    latest: Mapping[str, tuple[int, CandidateLocation]],
+    pending: Sequence[PendingFunction],
+) -> tuple[CandidateLocation, ...]:
+    """Resolve a later function-name search only when each name has one owner."""
+    eligible = [
+        item
+        for item in pending
+        if item.read_event_index < event_index
+        and item.file in latest
+        and latest[item.file][0] == item.producer_position
+        and re.search(rf"(?<![\w$]){re.escape(item.function)}(?![\w$])", action)
+    ]
+    owners: dict[str, set[str]] = defaultdict(set)
+    for item in eligible:
+        owners[item.function].add(item.file)
+    files = {item.file for item in eligible if len(owners[item.function]) == 1}
+    return tuple(latest[file][1] for file in latest if file in files)
 
 
 def _read_span(event: TraceEvent) -> ReadSpan | None:
@@ -660,7 +704,7 @@ def _sed_read_span(command: str) -> ReadSpan | None:
         tokens = shlex.split(command)
     except ValueError:
         return None
-    if not tokens or tokens[0].lower() != "sed":
+    if not tokens or tokens[0].lower() != "sed" or "-n" not in tokens[1:]:
         return None
 
     ranges = [match for token in tokens[1:] if (match := re.fullmatch(r"(\d+)(?:,(\d+))?p", token))]
@@ -678,14 +722,14 @@ def _sed_read_span(command: str) -> ReadSpan | None:
     return ReadSpan(files[0], start, end) if 0 < start <= end else None
 
 
-def _usage_kind(event: TraceEvent) -> str | None:
+def _usage_kind(event: TraceEvent, *, precise_reads: bool = False) -> str | None:
     """Classify a later assistant action as opened, searched, or edited."""
     if event.role.lower() != "assistant":
         return None
     operation = _action_operation(event)
     if operation in _EDIT_ACTIONS:
         return "edited"
-    if operation in _OPEN_ACTIONS or _read_span(event) is not None:
+    if operation in _OPEN_ACTIONS or (precise_reads and _read_span(event) is not None):
         return "opened"
     calls = _event_calls(event)
     if any(_is_search_call(call) for call in calls):
