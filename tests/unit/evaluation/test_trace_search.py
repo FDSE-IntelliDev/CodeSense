@@ -423,6 +423,22 @@ def test_strict_grounding_confirms_viewed_function_from_later_reference(
     assert episode.answer == (CodeLocation("src/main/java/Foo.java", ("alpha",)),)
 
 
+def test_strict_grounding_accepts_unique_basename_with_pending_function(
+    tmp_path: Path,
+) -> None:
+    events = (
+        *_foo_search(),
+        _foo_view(3, 5),
+        TraceEvent(3, "assistant", "Foo.java Foo.alpha controls the behavior."),
+    )
+
+    episode = supervise_search_episodes(
+        _trace_case(events), grounder=_strict_grounder(tmp_path)
+    ).episodes[0]
+
+    assert episode.answer == (CodeLocation("src/main/java/Foo.java", ("alpha",)),)
+
+
 def test_strict_grounding_keeps_only_used_functions_from_wide_range(
     tmp_path: Path,
 ) -> None:

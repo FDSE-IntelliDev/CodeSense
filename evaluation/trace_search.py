@@ -326,7 +326,16 @@ def _collect_grounded_evidence(
         matched = _match_candidate(action, [item[1] for item in latest.values()])
         if kind is None:
             matched = tuple(
-                candidate for candidate in matched if _is_qualified_reference(action, candidate)
+                candidate
+                for candidate in matched
+                if _is_qualified_reference(action, candidate)
+                or _mentions_pending_function(
+                    action,
+                    candidate.file,
+                    episodes[latest[candidate.file][0]].anchor_event,
+                    event.index,
+                    pending,
+                )
             )
             kind = "referenced"
         read_span = _read_span(event) if kind == "opened" else None
@@ -590,6 +599,23 @@ def _confirmed_pending_functions(
 
     requested = [item.function for item in eligible if item.function in names]
     return grounder.existing_functions(file, requested)
+
+
+def _mentions_pending_function(
+    action: str,
+    file: str,
+    producer_anchor: int,
+    event_index: int,
+    pending: Sequence[PendingFunction],
+) -> bool:
+    """Accept a unique filename reference only when it names an earlier pending function."""
+    return any(
+        item.file == file
+        and item.producer_anchor == producer_anchor
+        and item.read_event_index < event_index
+        and re.search(rf"(?<![\w$]){re.escape(item.function)}(?![\w$])", action)
+        for item in pending
+    )
 
 
 def _read_span(event: TraceEvent) -> ReadSpan | None:
