@@ -72,7 +72,7 @@ def _clean_location(location: object, repo_root: Path) -> object:
     path = repo_root / file
     file_exists = bool(file) and path.is_file()
     source = _read_source(path) if file_exists else None
-    declared = declared_functions(source) if source is not None else set()
+    declared = _safe_declared_functions(source) if source is not None else set()
     return {
         **dict(location),
         "file_exist": file_exists,
@@ -81,6 +81,14 @@ def _clean_location(location: object, repo_root: Path) -> object:
             for function in function_values
         },
     }
+
+
+def _safe_declared_functions(source: str) -> set[str]:
+    """Treat a scanner failure as unknown functions for this one file."""
+    try:
+        return declared_functions(source)
+    except Exception:  # noqa: BLE001 -- one malformed file must not stop mining
+        return set()
 
 
 def _read_source(path: Path) -> str | None:

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+import evaluation.answer_cleaning as answer_cleaning
 from evaluation.answer_cleaning import (
     clean_record,
     declared_functions,
@@ -105,6 +108,24 @@ def test_clean_record_marks_missing_file_and_all_its_functions_absent(tmp_path: 
     assert cleaned["answer"][0]["functions"] == ["a", "b"]
     assert cleaned["answer"][0]["file_exist"] is False
     assert cleaned["answer"][0]["function_exist"] == {"a": False, "b": False}
+
+
+def test_clean_record_degrades_when_java_scanner_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _write_repo(tmp_path)
+    file = "src/main/java/com/amihaiemil/eoyaml/ReadPlainScalarValue.java"
+    record = {"answer": [{"file": file, "functions": ["value"]}]}
+
+    def fail_scan(source: str) -> set[str]:
+        raise RuntimeError("scanner unavailable")
+
+    monkeypatch.setattr(answer_cleaning, "declared_functions", fail_scan)
+
+    cleaned = clean_record(record, repo)
+
+    assert cleaned["answer"][0]["file_exist"] is True
+    assert cleaned["answer"][0]["function_exist"] == {"value": False}
 
 
 def test_clean_record_annotates_all_three_answer_fields(tmp_path: Path) -> None:

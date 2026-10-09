@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -143,14 +144,24 @@ def mine_queries(
     *,
     prompt_version: str = "trace-search-v3",
     grounder: FunctionGrounder | None = None,
+    strict_functions: bool = False,
 ) -> MiningBatch:
     """Generate one query per supervised episode and isolate episode failures."""
-    supervision = supervise_search_episodes(case, grounder=grounder, strict_functions=True)
+    supervision = supervise_search_episodes(
+        case, grounder=grounder, strict_functions=strict_functions
+    )
     trace_answer = extract_trace_answer(case)
     queries: list[PreparedQuery] = []
     skipped = list(supervision.skip_reasons)
+    anchor_counts = Counter(item.episode.anchor_event for item in supervision.episodes)
+    anchor_positions: Counter[int] = Counter()
     for supervised in supervision.episodes:
         episode = supervised.episode
+        call_position = anchor_positions[episode.anchor_event]
+        anchor_positions[episode.anchor_event] += 1
+        query_id = f"{case.trajectory_id}:{episode.anchor_event}"
+        if anchor_counts[episode.anchor_event] > 1:
+            query_id += f":{call_position}"
         prompt = build_prompt(case, supervised, prompt_version=prompt_version)
         generated, error = _parse_result(generator.generate(prompt))
         if generated is None:
@@ -170,7 +181,7 @@ def mine_queries(
             provenance["model"] = model
         queries.append(
             PreparedQuery(
-                query_id=f"{case.trajectory_id}:{episode.anchor_event}",
+                query_id=query_id,
                 repo=case.repo,
                 instance_id=case.instance_id,
                 trajectory_id=case.trajectory_id,

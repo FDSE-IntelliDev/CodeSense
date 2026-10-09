@@ -127,6 +127,7 @@ def _run_cases(
                     generator,
                     prompt_version=prompt_version,
                     grounder=grounder,
+                    strict_functions=True,
                 )
                 rows = [query.to_dict() for query in batch.queries]
                 rows = _clean_rows(rows, repo_root)

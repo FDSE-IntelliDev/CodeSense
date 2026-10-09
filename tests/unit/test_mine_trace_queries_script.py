@@ -205,6 +205,7 @@ def test_run_cases_reuses_repo_and_grounder_before_mining(
     resolve_calls: list[tuple[str, str]] = []
     grounder_calls: list[Path] = []
     received_grounders: list[object] = []
+    strict_modes: list[bool] = []
     cleaned_roots: list[Path] = []
     sentinel = object()
 
@@ -218,6 +219,7 @@ def test_run_cases_reuses_repo_and_grounder_before_mining(
 
     def mine(*args: object, **kwargs: object) -> object:
         received_grounders.append(kwargs["grounder"])
+        strict_modes.append(bool(kwargs["strict_functions"]))
         row = {"repo": "owner/repo", "base_commit": "abc", "answer": []}
         query = SimpleNamespace(to_dict=lambda: dict(row))
         return SimpleNamespace(
@@ -249,6 +251,7 @@ def test_run_cases_reuses_repo_and_grounder_before_mining(
     assert resolve_calls == [("owner/repo", "abc")]
     assert grounder_calls == [repo_root]
     assert received_grounders == [sentinel, sentinel]
+    assert strict_modes == [True, True]
     assert cleaned_roots == [repo_root, repo_root]
 
 

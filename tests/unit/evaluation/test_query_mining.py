@@ -144,9 +144,14 @@ def test_mine_queries_propagates_base_commit_from_the_trace() -> None:
     assert batch.queries[0].base_commit == "deadbeefcafe"
 
 
-@pytest.mark.parametrize("grounder", [None, object()])
+@pytest.mark.parametrize(
+    ("grounder", "strict_functions"),
+    [(None, False), (object(), False), (None, True)],
+)
 def test_mine_queries_forwards_optional_grounder(
-    grounder: object | None, monkeypatch: pytest.MonkeyPatch
+    grounder: object | None,
+    strict_functions: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     received: list[tuple[object | None, bool]] = []
 
@@ -161,10 +166,15 @@ def test_mine_queries_forwards_optional_grounder(
 
     monkeypatch.setattr(query_mining, "supervise_search_episodes", supervise)
 
-    batch = mine_queries(_case(), _Generator(), grounder=grounder)
+    batch = mine_queries(
+        _case(),
+        _Generator(),
+        grounder=grounder,
+        strict_functions=strict_functions,
+    )
 
     assert batch.queries == ()
-    assert received == [(grounder, True)]
+    assert received == [(grounder, strict_functions)]
 
 
 def test_mine_queries_returns_one_row_per_supervised_episode() -> None:
@@ -177,6 +187,59 @@ def test_mine_queries_returns_one_row_per_supervised_episode() -> None:
     assert batch.search_episode_count == 2
     assert batch.eligible_episode_count == 2
     assert len(generator.prompts) == 2
+
+
+def test_mine_queries_disambiguates_multiple_search_calls_from_one_event() -> None:
+    events = (
+        TraceEvent(0, "user", "Two runtime policies are inconsistent."),
+        TraceEvent(1, "assistant", "I will inspect both implementations."),
+        TraceEvent(
+            2,
+            "assistant",
+            "",
+            tool_calls=(
+                ToolCall("foo", "rg", "rg Foo src/main/java"),
+                ToolCall("bar", "rg", "rg Bar src/main/java"),
+            ),
+        ),
+        TraceEvent(3, "tool", "", tool_output="src/main/java/Foo.java", tool_call_id="foo"),
+        TraceEvent(4, "tool", "", tool_output="src/main/java/Bar.java", tool_call_id="bar"),
+        TraceEvent(
+            5,
+            "assistant",
+            "",
+            "view",
+            '{"path":"src/main/java/Foo.java"}',
+            None,
+        ),
+        TraceEvent(
+            6,
+            "assistant",
+            "",
+            "view",
+            '{"path":"src/main/java/Bar.java"}',
+            None,
+        ),
+    )
+    case = TraceCase(
+        "acme/project",
+        "java",
+        "issue-1",
+        "trace-1",
+        "Two runtime policies are inconsistent.",
+        None,
+        events,
+        {},
+    )
+    response = _valid_response("Find code whose policy changes runtime behavior.")
+
+    batch = mine_queries(
+        case,
+        _Generator(response, response),
+        strict_functions=True,
+    )
+
+    assert [query.query_id for query in batch.queries] == ["trace-1:2:0", "trace-1:2:1"]
 
 
 def test_mine_queries_share_one_trace_answer() -> None:
