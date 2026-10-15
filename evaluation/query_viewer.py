@@ -171,8 +171,11 @@ def query_viewer_page(*, refresh_seconds: float = REFRESH_SECONDS) -> str:
       if (!items.length) return element('div', 'empty', '没有结构化代码位置');
       items.forEach(value => {{
         const location = mapping(value);
-        const suffix = sequence(location.functions).length
-          ? ' :: ' + sequence(location.functions).map(String).join(', ') : '';
+        const classes = sequence(location.classes).length
+          ? ' :: class ' + sequence(location.classes).map(String).join(', ') : '';
+        const functions = sequence(location.functions).length
+          ? ' :: function ' + sequence(location.functions).map(String).join(', ') : '';
+        const suffix = classes + functions;
         list.append(element('li', '', String(location.file || 'unknown file') + suffix));
       }});
       return list;

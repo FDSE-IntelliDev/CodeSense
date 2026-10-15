@@ -10,6 +10,7 @@ separately so evaluation can exclude impossible gold without losing provenance.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -38,12 +39,19 @@ def normalize_function_name(value: object) -> str:
 
 def declared_functions(source_text: str) -> set[str]:
     """Normalized names of methods and constructors declared in one Java file."""
-    result = JavaDeclarationScanner.for_java().scan(source_text)
-    return {
-        normalize_function_name(declaration.name)
-        for declaration in result.declarations
-        if declaration.kind in _CALLABLE_KINDS and declaration.name
+    return _declared_symbols(source_text)[0]
+
+
+def _declared_symbols(source_text: str) -> tuple[set[str], set[str]]:
+    """Collect callable and uniquely named class declarations in one scan."""
+    declarations = JavaDeclarationScanner.for_java().scan(source_text).declarations
+    functions = {
+        normalize_function_name(item.name)
+        for item in declarations
+        if item.kind in _CALLABLE_KINDS and item.name
     }
+    counts = Counter(item.name for item in declarations if item.kind == "class" and item.name)
+    return functions, {name for name, count in counts.items() if count == 1}
 
 
 def clean_record(record: Mapping[str, object], repo_root: Path) -> dict[str, object]:
@@ -69,26 +77,31 @@ def _clean_location(location: object, repo_root: Path) -> object:
     file = str(location.get("file") or "")
     functions = location.get("functions")
     function_values = functions if isinstance(functions, list) else []
+    classes = location.get("classes")
+    class_values = classes if isinstance(classes, list) else []
     path = repo_root / file
     file_exists = bool(file) and path.is_file()
     source = _read_source(path) if file_exists else None
-    declared = _safe_declared_functions(source) if source is not None else set()
+    declared_functions, declared_classes = (
+        _safe_declared_symbols(source) if source else (set(), set())
+    )
     return {
         **dict(location),
         "file_exist": file_exists,
         "function_exist": {
-            str(function): normalize_function_name(function) in declared
+            str(function): normalize_function_name(function) in declared_functions
             for function in function_values
         },
+        "class_exist": {str(name): str(name) in declared_classes for name in class_values},
     }
 
 
-def _safe_declared_functions(source: str) -> set[str]:
-    """Treat a scanner failure as unknown functions for this one file."""
+def _safe_declared_symbols(source: str) -> tuple[set[str], set[str]]:
+    """Treat one scanner failure as unknown symbols for this file."""
     try:
-        return declared_functions(source)
+        return _declared_symbols(source)
     except Exception:  # noqa: BLE001 -- one malformed file must not stop mining
-        return set()
+        return set(), set()
 
 
 def _read_source(path: Path) -> str | None:
