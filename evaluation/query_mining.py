@@ -10,10 +10,17 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from evaluation.function_grounding import FunctionGrounder
-from evaluation.models import PreparedQuery, TraceCase, TraceEvent
+from evaluation.models import PreparedQuery, SearchTaskSegment, TraceCase, TraceEvent
+from evaluation.task_segmentation import (
+    build_segmentation_prompt,
+    parse_task_segments,
+    render_trace_event,
+)
+from evaluation.task_supervision import supervise_search_task
 from evaluation.trace_search import (
     SupervisedEpisode,
     extract_trace_answer,
+    find_search_episodes,
     is_search_event,
     supervise_search_episodes,
 )
@@ -25,10 +32,12 @@ __all__ = [
     "OpenAIQueryGenerator",
     "QueryGenerator",
     "build_prompt",
+    "build_task_query_prompt",
     "contains_shell_or_java_path",
     "is_pure_direct_lookup",
     "is_search_event",
     "mine_queries",
+    "mine_task_queries",
     "mine_query",
     "search_context",
 ]
@@ -136,6 +145,137 @@ state, failure, performance, responsibility, or side-effect constraint.
 If this search cannot support such a query, return {{"status":"invalid trace"}}.
 Do not return a result path, shell command, code fence, answer, or future-trace information.
 """.strip()
+
+
+def build_task_query_prompt(
+    case: TraceCase,
+    segment: SearchTaskSegment,
+    *,
+    prompt_version: str,
+) -> str:
+    """Ask for one semantic query using only this task's selected events."""
+    selected = set(segment.event_ids)
+    context = "\n".join(
+        render_trace_event(event)
+        for event in case.events
+        if event.index in selected and event.role.lower() in {"assistant", "tool"}
+    )
+    return f"""You create one semantic code-search query for a Java repository.
+
+Prompt version: {prompt_version}
+Issue statement:
+{case.issue_statement}
+
+This search task: {segment.summary}
+Only events selected for this task (actions, results, and later use):
+{context or "(none)"}
+
+Describe the behavior, responsibility, state change, failure mechanism, or performance
+effect this task investigates. Exact technical anchors are allowed, but the query must
+also explain why the code matters. Keep one English sentence under 20 words.
+Do not repeat an answer file path, function declaration, shell command, patch detail,
+or test result found later in the events. Do not merely copy the task summary.
+
+These examples are fictional and must not be copied:
+Good: Find where ZephyrQueue delays producers to keep buffered tasks within its memory budget.
+Good: Find logic that leaves lunar-map tiles stale after an ObservatorySession changes regions.
+Bad: Find Java files that reference ZephyrQueue.
+Bad: Locate calls to flushTelemetry.
+
+Return one JSON object only:
+{{"status":"valid","query":"...","reason":"...","anchor_terms":["..."],
+"semantic_constraints":["..."]}}
+If this task cannot support a semantic query, return {{"status":"invalid trace"}}.
+""".strip()
+
+
+def mine_task_queries(
+    case: TraceCase,
+    generator: QueryGenerator,
+    *,
+    segmentation_prompt_version: str,
+    query_prompt_version: str,
+    max_segmentation_prompt_chars: int,
+    grounder: FunctionGrounder | None = None,
+    strict_functions: bool = True,
+) -> MiningBatch:
+    """Run one segmentation call, then one query call per answer-bearing task."""
+    search_count = len(find_search_episodes(case.events).episodes)
+    try:
+        segmentation_prompt = build_segmentation_prompt(
+            case,
+            prompt_version=segmentation_prompt_version,
+            max_prompt_chars=max_segmentation_prompt_chars,
+        )
+    except ValueError as exc:
+        return MiningBatch((), (str(exc),), search_count, 0)
+
+    raw_segmentation = generator.generate(segmentation_prompt)
+    segmentation = parse_task_segments(case, raw_segmentation)
+    trace_answer = extract_trace_answer(case)
+    by_id = {event.index: event for event in case.events}
+    queries: list[PreparedQuery] = []
+    skipped = list(segmentation.skip_reasons)
+    eligible = 0
+    model = getattr(generator, "model", None)
+
+    for task_index, segment in enumerate(segmentation.segments):
+        supervised = supervise_search_task(
+            case, segment, grounder=grounder, strict_functions=strict_functions
+        )
+        if supervised is None:
+            skipped.append("no_task_gold")
+            continue
+        eligible += 1
+        prompt = build_task_query_prompt(case, segment, prompt_version=query_prompt_version)
+        generated, error = _parse_result(generator.generate(prompt))
+        if generated is None:
+            skipped.append(error or "invalid_model_json")
+            continue
+        if error := _query_error(generated):
+            skipped.append(error)
+            continue
+
+        provenance: dict[str, object] = {
+            "segmentation_prompt_version": segmentation_prompt_version,
+            "segmentation_prompt": segmentation_prompt,
+            "segmentation_output": raw_segmentation or "",
+            "prompt_version": query_prompt_version,
+            "prompt": prompt,
+            "query_reason": generated.reason,
+            "candidate_count": len(supervised.candidate_answers),
+        }
+        if model:
+            provenance["model"] = model
+        queries.append(
+            PreparedQuery(
+                query_id=f"{case.trajectory_id}:task:{task_index}",
+                repo=case.repo,
+                instance_id=case.instance_id,
+                trajectory_id=case.trajectory_id,
+                issue_statement=case.issue_statement,
+                query=generated.query,
+                answer=supervised.answer,
+                base_commit=case.base_commit,
+                trace_answer=trace_answer,
+                candidate_answers=supervised.candidate_answers,
+                usage_evidence=supervised.usage_evidence,
+                anchor_terms=generated.anchor_terms,
+                semantic_constraints=generated.semantic_constraints,
+                source_event_indices=tuple(
+                    index for index in segment.event_ids if by_id[index].role.lower() != "tool"
+                ),
+                result_event_indices=tuple(
+                    index for index in segment.event_ids if by_id[index].role.lower() == "tool"
+                ),
+                strategy="trace-task-generated",
+                source_events=case.events,
+                provenance=provenance,
+                segment_event_indices=segment.event_ids,
+                segment_summary=segment.summary,
+            )
+        )
+    return MiningBatch(tuple(queries), tuple(skipped), search_count, eligible)
 
 
 def mine_queries(

@@ -5,14 +5,16 @@ from types import SimpleNamespace
 import pytest
 
 import evaluation.query_mining as query_mining
-from evaluation.models import CodeLocation, ToolCall, TraceCase, TraceEvent
+from evaluation.models import CodeLocation, SearchTaskSegment, ToolCall, TraceCase, TraceEvent
 from evaluation.query_mining import (
     MiningBatch,
     build_prompt,
+    build_task_query_prompt,
     contains_shell_or_java_path,
     is_pure_direct_lookup,
     is_search_event,
     mine_queries,
+    mine_task_queries,
 )
 from evaluation.trace_search import supervise_search_episodes
 
@@ -187,6 +189,111 @@ def test_mine_queries_returns_one_row_per_supervised_episode() -> None:
     assert batch.search_episode_count == 2
     assert batch.eligible_episode_count == 2
     assert len(generator.prompts) == 2
+
+
+def _task_response() -> str:
+    return json.dumps(
+        {
+            "tasks": [
+                {"event_ids": [1, 2, 3, 4, 5], "summary": "Inspect pool behavior"},
+                {"event_ids": [6, 7, 8, 9], "summary": "Inspect buffer behavior"},
+            ]
+        }
+    )
+
+
+def test_mine_task_queries_calls_segmenter_once_then_query_model_per_valid_task() -> None:
+    case = _case(two_searches=True)
+    case = replace(
+        case,
+        events=(
+            *case.events,
+            TraceEvent(10, "assistant", "", "rg", "rg unused src/main/java"),
+            TraceEvent(11, "tool", "", "rg", tool_output="src/main/java/Unused.java"),
+        ),
+    )
+    segmentation = json.loads(_task_response())
+    segmentation["tasks"].append({"event_ids": [10, 11], "summary": "Unused search"})
+    generator = _Generator(
+        json.dumps(segmentation),
+        _valid_response("Find where pool policy changes reusable connection selection."),
+        _valid_response("Find where buffer policy changes write pressure."),
+    )
+
+    batch = mine_task_queries(
+        case,
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+    )
+
+    assert [query.query_id for query in batch.queries] == ["trace-1:task:0", "trace-1:task:1"]
+    assert [query.answer[0].file for query in batch.queries] == [
+        "src/main/java/Pool.java",
+        "src/main/java/Buffer.java",
+    ]
+    assert len(generator.prompts) == 3
+    assert batch.eligible_episode_count == 2
+    assert "no_task_gold" in batch.skip_reasons
+
+
+def test_task_prompt_contains_only_issue_and_selected_events() -> None:
+    case = _case(two_searches=True)
+    prompt = build_task_query_prompt(
+        case,
+        SearchTaskSegment((1, 2, 3, 4, 5), "Inspect pool behavior"),
+        prompt_version="task-query-v1",
+    )
+
+    assert case.issue_statement in prompt
+    assert "isPoolLifo" in prompt
+    assert "src/main/java/Pool.java" in prompt
+    assert "watermark" not in prompt
+    assert "src/main/java/Buffer.java" not in prompt
+    assert "SECRET_PATCH" not in prompt
+
+
+def test_task_record_has_segment_fields_and_stable_id() -> None:
+    generator = _Generator(
+        _task_response(),
+        _valid_response("Find where pool policy changes reusable connection selection."),
+        _valid_response("Find where buffer policy changes write pressure."),
+    )
+
+    records = mine_task_queries(
+        _case(two_searches=True),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+    ).queries
+
+    assert records[0].to_dict()["segment_event_indices"] == [1, 2, 3, 4, 5]
+    assert records[0].to_dict()["segment_summary"] == "Inspect pool behavior"
+    assert records[0].strategy == "trace-task-generated"
+    assert records[0].source_event_indices == (1, 2, 4)
+    assert records[0].result_event_indices == (3, 5)
+    assert records[1].query_id == "trace-1:task:1"
+
+
+def test_invalid_query_does_not_drop_other_tasks() -> None:
+    generator = _Generator(
+        _task_response(),
+        '{"status":"invalid trace"}',
+        _valid_response("Find where buffer policy changes write pressure."),
+    )
+
+    batch = mine_task_queries(
+        _case(two_searches=True),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+    )
+
+    assert [query.query_id for query in batch.queries] == ["trace-1:task:1"]
+    assert "non_semantic_query" in batch.skip_reasons
 
 
 def test_mine_queries_disambiguates_multiple_search_calls_from_one_event() -> None:

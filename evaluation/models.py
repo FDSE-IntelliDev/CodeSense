@@ -134,6 +134,8 @@ class PreparedQuery:
     strategy: str = ""
     source_events: tuple[TraceEvent, ...] = ()
     provenance: Mapping[str, object] = field(default_factory=dict)
+    segment_event_indices: tuple[int, ...] = ()
+    segment_summary: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,4 +157,6 @@ class PreparedQuery:
             "strategy": self.strategy,
             "source_events": [event.to_dict() for event in self.source_events],
             "provenance": dict(self.provenance),
+            "segment_event_indices": list(self.segment_event_indices),
+            "segment_summary": self.segment_summary,
         }

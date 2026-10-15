@@ -23,7 +23,7 @@ def build_segmentation_prompt(
         rendered
         for event in case.events
         if event.role.lower() in {"assistant", "tool"}
-        if (rendered := _render_event(event))
+        if (rendered := render_trace_event(event))
     )
     prompt = f"""Extract independent code-search tasks from this Java coding-agent trace.
 
@@ -119,7 +119,7 @@ def parse_task_segments(case: TraceCase, raw: str | None) -> TaskSegmentation:
     return TaskSegmentation(tuple(segment for _, segment in found), tuple(reasons))
 
 
-def _render_event(event: TraceEvent) -> str:
+def render_trace_event(event: TraceEvent) -> str:
     label = f"[event {event.index} role={event.role}"
     if event.tool_name:
         label += f" tool={event.tool_name}"

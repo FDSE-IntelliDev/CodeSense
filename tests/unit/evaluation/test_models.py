@@ -179,3 +179,20 @@ def test_prepared_query_defaults_base_commit_to_none() -> None:
 
     assert query.base_commit is None
     assert query.to_dict()["base_commit"] is None
+
+
+def test_prepared_query_serializes_task_segment_metadata() -> None:
+    query = PreparedQuery(
+        query_id="trace-1:task:0",
+        repo="owner/repo",
+        instance_id="issue-1",
+        trajectory_id="trace-1",
+        issue_statement="Find behavior.",
+        query="Find code that delays draining after a queue is saturated.",
+        answer=(CodeLocation("src/main/java/Queue.java", ("drain",)),),
+        segment_event_indices=(1, 2, 5, 8),
+        segment_summary="Locate delayed queue draining",
+    )
+
+    assert query.to_dict()["segment_event_indices"] == [1, 2, 5, 8]
+    assert query.to_dict()["segment_summary"] == "Locate delayed queue draining"
