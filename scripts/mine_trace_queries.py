@@ -21,7 +21,7 @@ BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 MODEL = "qwen3.7-plus"
 TIMEOUT = 300.0
 PROMPT_VERSION = "trace-search-v3"
-SEGMENT_PROMPT_VERSION = "trace-segment-v1"
+SEGMENT_PROMPT_VERSION = "trace-segment-v2"
 TASK_QUERY_PROMPT_VERSION = "trace-task-query-v1"
 MAX_SEGMENT_PROMPT_CHARS = 200000
 # Keep the repository-local evaluation package importable when this file is

@@ -470,6 +470,104 @@ def test_evaluate_query_runs_every_route_and_keeps_ranked_hits() -> None:
     ]
 
 
+def test_evaluate_query_records_wall_elapsed_for_one_search_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_script()
+    ticks = iter((10.0, 11.5, 20.0, 22.0))
+    monkeypatch.setattr(module.time, "perf_counter", lambda: next(ticks))
+    calls: list[str] = []
+
+    class Project:
+        def search(self, query: str, *, route: str, limit: int) -> object:
+            calls.append(route)
+            return SimpleNamespace(route=route, elapsed=0.25, notes=[], hits=[])
+
+    record = {"query": "find queue logic", "answer": [{"file": "src/Queue.java"}]}
+    result = module._evaluate_query(Project(), record, routes=("lexical", "planned"), limit=20)
+
+    assert calls == ["lexical", "planned"]
+    assert result["routes"]["lexical"]["wall_elapsed"] == 1.5
+    assert result["routes"]["planned"]["wall_elapsed"] == 2.0
+    assert result["routes"]["lexical"]["elapsed"] == 0.25
+
+
+def test_summary_reports_latency_only_for_completed_queries() -> None:
+    module = _load_script()
+    cases = [
+        {
+            "evaluation": {
+                "skipped": False,
+                "routes": {
+                    "codegen": {
+                        "metrics": {},
+                        "route_fidelity": index != 3,
+                        "wall_elapsed": elapsed,
+                        "elapsed": elapsed / 2,
+                    }
+                },
+            }
+        }
+        for index, elapsed in enumerate((1.0, 2.0, 4.0, 8.0))
+    ]
+    cases.append(
+        {
+            "evaluation": {
+                "skipped": False,
+                "routes": {"codegen": {"error": "boom", "wall_elapsed": 100.0}},
+            }
+        }
+    )
+    cases.append({"evaluation": {"skipped": True, "routes": {}}})
+
+    summary = module._summarize(cases, ("codegen",))["codegen"]
+
+    assert summary["completed"] == 4
+    assert summary["errors"] == 1
+    assert summary["latency"]["wall_elapsed"] == {"mean": 3.75, "median": 3.0, "p95": 8.0}
+    assert summary["latency"]["search_elapsed"] == {
+        "mean": 1.875,
+        "median": 1.5,
+        "p95": 4.0,
+    }
+    assert summary["latency"]["faithful_wall_elapsed"] == {
+        "mean": 7 / 3,
+        "median": 2.0,
+        "p95": 4.0,
+    }
+
+
+def test_summary_keeps_fallback_latency_but_excludes_it_from_faithful() -> None:
+    module = _load_script()
+    cases = [
+        {
+            "evaluation": {
+                "skipped": False,
+                "routes": {
+                    "codegen": {
+                        "actual_route": "lexical",
+                        "route_fidelity": False,
+                        "metrics": {"file_recall": 1.0},
+                        "wall_elapsed": 5.0,
+                        "elapsed": 4.0,
+                    }
+                },
+            }
+        }
+    ]
+
+    summary = module._summarize(cases, ("codegen",))["codegen"]
+
+    assert summary["degraded"] == 1
+    assert summary["file_recall"] == 1.0
+    assert summary["latency"]["wall_elapsed"]["mean"] == 5.0
+    assert summary["latency"]["faithful_wall_elapsed"] == {
+        "mean": None,
+        "median": None,
+        "p95": None,
+    }
+
+
 def test_trace_coverage_includes_fallbacks_in_end_to_end_coverage() -> None:
     module = _load_script()
     trace_answer = [
@@ -725,6 +823,24 @@ def test_evaluate_query_records_error_without_metrics_when_search_raises() -> No
     assert planned["route_fidelity"] is False
     assert planned["hits"] == []
     assert "metrics" not in planned
+
+
+def test_evaluate_query_keeps_wall_elapsed_when_search_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_script()
+    ticks = iter((10.0, 12.5))
+    monkeypatch.setattr(module.time, "perf_counter", lambda: next(ticks))
+
+    class Project:
+        def search(self, query: str, *, route: str, limit: int) -> object:
+            raise RuntimeError("model failure")
+
+    record = {"query": "find queue logic", "answer": [{"file": "src/Queue.java"}]}
+    result = module._evaluate_query(Project(), record, routes=("codegen",), limit=20)
+
+    assert result["routes"]["codegen"]["error"] == "RuntimeError: model failure"
+    assert result["routes"]["codegen"]["wall_elapsed"] == 2.5
 
 
 def test_gold_problems_flags_globs_and_paths_missing_from_the_checkout(

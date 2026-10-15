@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -17,7 +19,7 @@ from codesense.llm import LlmConfig
 # Edit these values before running the evaluation. Parameters intentionally do
 # not come from a CLI, matching the other manual debugging scripts.
 _ROOT = Path(__file__).resolve().parents[1]
-BENCHMARK = str(_ROOT / "outputs/open_swe_traces/codesense-semantic-query.jsonl")
+BENCHMARK = str(_ROOT / "outputs/open_swe_traces/codesense-task-query.jsonl")
 PROJECTS_DIR = str(_ROOT / "evaluation/projects")
 INDEXES_DIR = f"{PROJECTS_DIR}/.indexes"
 OUTPUT = str(_ROOT / "outputs/open_swe_traces/codesense-evaluation.json")
@@ -343,8 +345,13 @@ def _evaluate_query(
 
     route_results: dict[str, object] = {}
     for route in routes:
+        started = time.perf_counter()
         try:
-            result = project.search(query, route=route, limit=limit)
+            try:
+                result = project.search(query, route=route, limit=limit)
+            finally:
+                # Measure only the online search call, not scoring or index setup.
+                wall_elapsed = time.perf_counter() - started
             metrics, labels = _score(
                 result.hits,
                 answers,
@@ -360,6 +367,7 @@ def _evaluate_query(
                 # away as an error. Only a raised exception loses the metrics.
                 "route_fidelity": result.route == route,
                 "elapsed": result.elapsed,
+                "wall_elapsed": wall_elapsed,
                 "notes": list(result.notes),
                 "script": str(getattr(result, "script", "") or ""),
                 "metrics": metrics,
@@ -373,6 +381,7 @@ def _evaluate_query(
             route_results[route] = {
                 "error": f"{type(exc).__name__}: {exc}",
                 "route_fidelity": False,
+                "wall_elapsed": wall_elapsed,
                 "hits": [],
             }
     return {**base, "skipped": False, "routes": route_results}
@@ -655,6 +664,13 @@ def _summarize(
             # `degraded` isolates how many fell back to another route.
             "degraded": len(valid) - len(faithful),
             "route_fidelity": _ratio(len(faithful), len(valid)),
+            "latency": {
+                "wall_elapsed": _latency_stats(result.get("wall_elapsed") for result in valid),
+                "search_elapsed": _latency_stats(result.get("elapsed") for result in valid),
+                "faithful_wall_elapsed": _latency_stats(
+                    result.get("wall_elapsed") for result in faithful
+                ),
+            },
             "observed_file_precision": _mean(
                 metric.get("observed_file_precision") for metric in metrics
             ),
@@ -861,6 +877,21 @@ def _ratio(numerator: int, denominator: int) -> float:
 def _mean(values: Any) -> float | None:
     numbers = [float(value) for value in values if isinstance(value, (int, float))]
     return sum(numbers) / len(numbers) if numbers else None
+
+
+def _latency_stats(values: Any) -> dict[str, float | None]:
+    """Summarize completed task times; P95 uses nearest-rank selection."""
+    numbers = sorted(float(value) for value in values if isinstance(value, (int, float)))
+    if not numbers:
+        return {"mean": None, "median": None, "p95": None}
+    size = len(numbers)
+    middle = size // 2
+    median = numbers[middle] if size % 2 else (numbers[middle - 1] + numbers[middle]) / 2
+    return {
+        "mean": sum(numbers) / size,
+        "median": median,
+        "p95": numbers[math.ceil(0.95 * size) - 1],
+    }
 
 
 if __name__ == "__main__":

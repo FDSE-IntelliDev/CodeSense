@@ -46,6 +46,9 @@ def test_task_prompt_renders_all_assistant_tool_event_ids_without_system_user_or
     assert "[event 3 role=assistant" in prompt
     assert "[event 9 role=tool" in prompt
     assert "src/main/java/Pool.java" in prompt
+    assert "action 3 -> result 4" in prompt
+    assert "action 8 -> result 9" in prompt
+    assert "Do not emit implementation, test-running, build, or git-history tasks" in prompt
     assert "SECRET_SYSTEM" not in prompt
     assert "SECRET_USER" not in prompt
     assert "SECRET_PATCH" not in prompt

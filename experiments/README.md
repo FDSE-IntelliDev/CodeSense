@@ -56,3 +56,28 @@ README 里的「问题」和「假设」是**开跑前**写的，不是跑完补
 
 归档里的 `git_dirty` 必须是 `no`。带着未提交改动跑出来的结果，
 三个月后没有任何办法复现——你不知道当时那些改动是什么。
+
+## Trace 搜索任务 benchmark 的记录口径
+
+任务级样本由 `scripts/mine_trace_queries.py` 写入独立的
+`codesense-task-query.jsonl`：一条 trace 可以产生多条任务记录，每条记录有一条语义
+query、片段级 `answer` 和共享的 `trace_answer`。不要与旧的「每个搜索命令一条
+query」样本混合计算均值。运行 `scripts/evaluation.py` 前固定仓库 revision、模型、
+route、top-20 限制及环境，并预热或复用索引。
+
+对每个 route，实验 README 应记录有效 trace/任务数、每任务平均搜索调用数、
+有文件 gold 和函数 gold 的任务占比、跳过原因，以及 file recall、observed file
+precision、函数 gold 存在时的 function recall/precision。`candidate_answers`
+不是主 gold；共享的 `trace_answer` 是辅助覆盖率，单独报告。
+
+在线时间只围绕每条任务的一次 `Project.search()`：逐条保留 `wall_elapsed`
+和 `result.elapsed`，汇总完成任务的均值、中位数及 nearest-rank P95；错误调用
+保留耗时但不纳入分布。请求 route 与实际 route 不同时计为 degraded，准确率和
+耗时仍保留，同时另报 faithful-only 的耗时分布。索引下载、构建和首次打开属于
+离线成本，另列耗时与硬件条件，不能计入在线搜索。
+
+扩大样本前人工抽查少量 resolved Java trace：核对同一目标是否合并、不同目标
+是否分开；query 是否在任务开始时可提出且与片段 gold 一致；函数 gold 是否具有
+搜索、精确读取、base-commit AST 和更晚独立使用的证据链；其他任务的 event
+是否越界进入 query 或 gold。记录错误样本的 `trajectory_id`、任务 ID、问题类型
+和处理决定，保留 JSONL/viewer 截图或报告路径，不把未审查样本当作质量结论。

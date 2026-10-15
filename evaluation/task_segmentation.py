@@ -19,6 +19,11 @@ def build_segmentation_prompt(
     case: TraceCase, *, prompt_version: str, max_prompt_chars: int
 ) -> str:
     """Show every assistant/tool event while keeping large fields bounded."""
+    hints = "\n".join(
+        f"action {episode.anchor_event} -> result "
+        + ", ".join(str(event.index) for event in episode.result_events)
+        for episode in find_search_episodes(case.events).episodes
+    )
     events = "\n".join(
         rendered
         for event in case.events
@@ -31,15 +36,23 @@ Prompt version: {prompt_version}
 Issue statement:
 {case.issue_statement}
 
+Recognized code-search action/result pairs (hints, not an exhaustive list):
+{hints or "(none)"}
+
 Assistant and tool events in their original order:
 {events or "(none)"}
 
 Return one JSON object only:
 {{"tasks":[{{"event_ids":[...],"summary":"one brief task description"}}]}}
-For each task select its relevant search actions, their tool results, precise reads,
-and later reasoning or use. Event IDs refer to the original trace and may be sparse.
-Group repeated searches serving one semantic goal. Keep different goals separate.
-Do not assign the final finish response. Do not output queries or code answers.
+Emit only code-location tasks: each needs a search action, its paired result, and
+later events showing that a found production Java file was read or used. Include
+those later events in the same task even if other events lie between them. Event
+IDs refer to the original trace and may be sparse. Group repeated searches
+serving one semantic goal; keep different search goals separate.
+Do not emit implementation, test-running, build, or git-history tasks. A task summary
+describes what code to locate, not a fix to make. If none qualify, return
+{{"tasks":[]}}. Do not assign the final finish response. Do not output queries
+or code answers.
 """.strip()
     if len(prompt) > max_prompt_chars:
         raise ValueError("trace_too_large")
