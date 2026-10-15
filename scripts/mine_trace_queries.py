@@ -14,13 +14,16 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[1]
 INPUT = str(_ROOT / "outputs/open_swe_traces/open_swe_java_sample.jsonl")
 OUTPUT_DIR = str(_ROOT / "outputs/open_swe_traces")
-OUTPUT = f"{OUTPUT_DIR}/codesense-semantic-query.jsonl"
+OUTPUT = f"{OUTPUT_DIR}/codesense-task-query.jsonl"
 LIMIT = 0
 DRY_RUN = False
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 MODEL = "qwen3.7-plus"
 TIMEOUT = 300.0
 PROMPT_VERSION = "trace-search-v3"
+SEGMENT_PROMPT_VERSION = "trace-segment-v1"
+TASK_QUERY_PROMPT_VERSION = "trace-task-query-v1"
+MAX_SEGMENT_PROMPT_CHARS = 200000
 # Keep the repository-local evaluation package importable when this file is
 # launched as ``python scripts/mine_trace_queries.py``. The scripts directory
 # contains evaluation.py, so the repository root must precede it even when an
@@ -36,9 +39,11 @@ from evaluation.query_mining import (  # noqa: E402
     QueryGenerator,
     build_prompt,
     mine_queries,
+    mine_task_queries,
 )
 from evaluation.repo_cache import resolve_repo  # noqa: E402
-from evaluation.trace_search import supervise_search_episodes  # noqa: E402
+from evaluation.task_segmentation import build_segmentation_prompt  # noqa: E402
+from evaluation.trace_search import find_search_episodes, supervise_search_episodes  # noqa: E402
 
 
 def main() -> int:
@@ -69,7 +74,10 @@ def main() -> int:
         generator,
         output_path,
         limit=LIMIT,
-        prompt_version=PROMPT_VERSION,
+        prompt_version=TASK_QUERY_PROMPT_VERSION,
+        segmentation_prompt_version=SEGMENT_PROMPT_VERSION,
+        max_segmentation_prompt_chars=MAX_SEGMENT_PROMPT_CHARS,
+        mode="task",
         dry_run=DRY_RUN,
     )
     print(json.dumps(summary, ensure_ascii=False))
@@ -100,6 +108,32 @@ def _prompt_rows(
     )
 
 
+def _task_prompt_rows(
+    case: TraceCase, prompt_version: str, max_prompt_chars: int
+) -> tuple[list[dict[str, object]], int, int, tuple[str, ...]]:
+    """Dry-run previews only the first LLM call; segments do not exist yet."""
+    search_count = len(find_search_episodes(case.events).episodes)
+    try:
+        prompt = build_segmentation_prompt(
+            case, prompt_version=prompt_version, max_prompt_chars=max_prompt_chars
+        )
+    except ValueError as exc:
+        return [], search_count, 0, (str(exc),)
+    return (
+        [
+            {
+                "type": "segmentation_prompt",
+                "repo": case.repo,
+                "trajectory_id": case.trajectory_id,
+                "prompt": prompt,
+            }
+        ],
+        search_count,
+        0,
+        (),
+    )
+
+
 def _run_cases(
     cases: Iterable[TraceCase],
     generator: QueryGenerator | None,
@@ -108,6 +142,9 @@ def _run_cases(
     limit: int,
     prompt_version: str,
     dry_run: bool,
+    mode: str = "episode",
+    segmentation_prompt_version: str = SEGMENT_PROMPT_VERSION,
+    max_segmentation_prompt_chars: int = MAX_SEGMENT_PROMPT_CHARS,
 ) -> dict[str, object]:
     processed = written = search_episodes = eligible_episodes = 0
     repo_states: dict[tuple[str, str], tuple[Path | None, FunctionGrounder | None]] = {}
@@ -117,18 +154,34 @@ def _run_cases(
             if limit and processed >= limit:
                 break
             if dry_run:
-                rows, search_count, eligible_count, reasons = _prompt_rows(case, prompt_version)
+                if mode == "task":
+                    rows, search_count, eligible_count, reasons = _task_prompt_rows(
+                        case, segmentation_prompt_version, max_segmentation_prompt_chars
+                    )
+                else:
+                    rows, search_count, eligible_count, reasons = _prompt_rows(case, prompt_version)
             else:
                 if generator is None:
                     raise ValueError("generator is required unless DRY_RUN is true")
                 repo_root, grounder = _grounding_for_case(case, repo_states, skip_reasons)
-                batch = mine_queries(
-                    case,
-                    generator,
-                    prompt_version=prompt_version,
-                    grounder=grounder,
-                    strict_functions=True,
-                )
+                if mode == "task":
+                    batch = mine_task_queries(
+                        case,
+                        generator,
+                        segmentation_prompt_version=segmentation_prompt_version,
+                        query_prompt_version=prompt_version,
+                        max_segmentation_prompt_chars=max_segmentation_prompt_chars,
+                        grounder=grounder,
+                        strict_functions=True,
+                    )
+                else:
+                    batch = mine_queries(
+                        case,
+                        generator,
+                        prompt_version=prompt_version,
+                        grounder=grounder,
+                        strict_functions=True,
+                    )
                 rows = [query.to_dict() for query in batch.queries]
                 rows = _clean_rows(rows, repo_root)
                 search_count = batch.search_episode_count
@@ -141,13 +194,17 @@ def _run_cases(
             written += len(rows)
             search_episodes += search_count
             eligible_episodes += eligible_count
-    return {
+    summary = {
         "processed_traces": processed,
         "search_episodes": search_episodes,
         "eligible_episodes": eligible_episodes,
         "written_queries": written,
         "skipped": dict(skip_reasons),
     }
+    if mode == "task":
+        summary["eligible_tasks"] = eligible_episodes
+        summary["written_tasks"] = 0 if dry_run else written
+    return summary
 
 
 def _grounding_for_case(

@@ -24,7 +24,7 @@ INPUT = (
     Path(__file__).resolve().parents[1]
     / "outputs"
     / "open_swe_traces"
-    / "codesense-semantic-query.jsonl"
+    / "codesense-task-query.jsonl"
 )
 PORT = 8766
 REFRESH_SECONDS = 2.0
@@ -190,7 +190,7 @@ def query_viewer_page(*, refresh_seconds: float = REFRESH_SECONDS) -> str:
       }});
       return list;
     }}
-    function eventCard(rawEvent, promptEvents, resultEvents) {{
+    function eventCard(rawEvent, promptEvents, resultEvents, taskMode = false) {{
       const event = mapping(rawEvent);
       const index = Number(event.index);
       const isPrompt = promptEvents.has(index);
@@ -199,7 +199,8 @@ def query_viewer_page(*, refresh_seconds: float = REFRESH_SECONDS) -> str:
       const details = element('details', 'event' + state);
       if (isPrompt || isResult) details.open = true;
       const tool = event.tool_name ? ' · ' + String(event.tool_name) : '';
-      const marker = isPrompt ? ' · prompt 可见' : isResult ? ' · 搜索结果（prompt 不可见）' : '';
+      const marker = taskMode ? ' · 任务片段（query prompt 可见）' :
+        isPrompt ? ' · prompt 可见' : isResult ? ' · 搜索结果（prompt 不可见）' : '';
       details.append(element('summary', '', 'Event ' + index + ' · ' + String(event.role || 'unknown') + tool + marker));
       const body = element('div', 'event-body');
       [['Text','text'],['Tool input','tool_input'],['Tool output','tool_output']].forEach(pair => {{
@@ -221,6 +222,8 @@ def query_viewer_page(*, refresh_seconds: float = REFRESH_SECONDS) -> str:
       const identity = element('div');
       identity.append(element('span', 'pill', 'Query ' + queryNumber));
       identity.append(element('h2', '', record.query_id || 'unnamed query'));
+      if (record.segment_summary)
+        identity.append(element('div', 'meta', 'Search task: ' + record.segment_summary));
       identity.append(element('div', 'meta', 'source events: ' +
         (sequence(record.source_event_indices).join(', ') || '(none)') +
         ' · result events: ' + (sequence(record.result_event_indices).join(', ') || '(none)')));
@@ -246,10 +249,12 @@ def query_viewer_page(*, refresh_seconds: float = REFRESH_SECONDS) -> str:
       const events = element('div', 'trace');
       const promptEvents = new Set(sequence(record.source_event_indices).map(Number));
       const resultEvents = new Set(sequence(record.result_event_indices).map(Number));
-      const related = new Set([...promptEvents, ...resultEvents]);
+      const taskEvents = sequence(record.segment_event_indices);
+      const related = taskEvents.length
+        ? new Set(taskEvents.map(Number)) : new Set([...promptEvents, ...resultEvents]);
       sequence(record.source_events)
         .filter(event => related.has(Number(mapping(event).index)))
-        .forEach(event => events.append(eventCard(event, promptEvents, resultEvents)));
+        .forEach(event => events.append(eventCard(event, promptEvents, resultEvents, taskEvents.length > 0)));
       if (!events.childNodes.length)
         events.append(element('div', 'empty', '没有与该 query 关联的 trace 事件'));
       trace.append(events);
@@ -307,9 +312,11 @@ def query_viewer_page(*, refresh_seconds: float = REFRESH_SECONDS) -> str:
         ' · ' + queryLinks.length + ' queries'));
       details.append(summary);
       queryLinks.forEach(item => {{
-        const link = element('a', '', 'Query ' + item.number);
+        const link = element('a', '', (item.query.segment_summary ? 'Task ' : 'Query ') + item.number);
         link.href = '#' + item.id;
         link.append(element('span', '', item.query.query_id || ''));
+        if (item.query.segment_summary)
+          link.append(element('span', '', item.query.segment_summary));
         details.append(link);
       }});
       return details;

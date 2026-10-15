@@ -66,6 +66,71 @@ def test_run_cases_writes_every_query_returned_for_one_trace(
     assert summary["eligible_episodes"] == 2
 
 
+def test_script_writes_one_row_per_valid_task_and_counts_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script()
+    rows = (
+        {"query_id": "trace-1:task:0", "trace_answer": [{"file": "Foo.java"}]},
+        {"query_id": "trace-1:task:1", "trace_answer": [{"file": "Foo.java"}]},
+    )
+    batch = SimpleNamespace(
+        queries=tuple(SimpleNamespace(to_dict=lambda row=row: row) for row in rows),
+        skip_reasons=("no_task_gold",),
+        search_episode_count=3,
+        eligible_episode_count=2,
+    )
+    monkeypatch.setattr(module, "mine_task_queries", lambda *args, **kwargs: batch)
+    output = tmp_path / "tasks.jsonl"
+
+    summary = module._run_cases(
+        (SimpleNamespace(repo="owner/repo", base_commit=None),),
+        object(),
+        output,
+        limit=0,
+        prompt_version="task-query-v1",
+        segmentation_prompt_version="task-segment-v1",
+        max_segmentation_prompt_chars=200000,
+        mode="task",
+        dry_run=False,
+    )
+
+    written = [json.loads(line) for line in output.read_text().splitlines()]
+    assert [row["query_id"] for row in written] == ["trace-1:task:0", "trace-1:task:1"]
+    assert written[0]["trace_answer"] == written[1]["trace_answer"]
+    assert summary["written_tasks"] == 2
+    assert summary["eligible_tasks"] == 2
+    assert summary["skipped"] == {"no_task_gold": 1}
+
+
+def test_dry_run_emits_first_stage_prompt_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_script()
+    case = SimpleNamespace(repo="owner/repo", trajectory_id="trace-1", events=())
+    monkeypatch.setattr(module, "build_segmentation_prompt", lambda *args, **kwargs: "SEGMENT")
+    output = tmp_path / "prompts.jsonl"
+
+    summary = module._run_cases(
+        (case,),
+        None,
+        output,
+        limit=0,
+        prompt_version="task-query-v1",
+        segmentation_prompt_version="task-segment-v1",
+        max_segmentation_prompt_chars=200000,
+        mode="task",
+        dry_run=True,
+    )
+
+    row = json.loads(output.read_text().splitlines()[0])
+    assert row["type"] == "segmentation_prompt"
+    assert row["prompt"] == "SEGMENT"
+    assert row["trajectory_id"] == "trace-1"
+    assert "query" not in row
+    assert summary["written_tasks"] == 0
+
+
 def test_run_cases_does_not_stop_after_ten_processed_traces(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

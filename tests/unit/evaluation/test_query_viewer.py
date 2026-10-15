@@ -157,6 +157,24 @@ def test_query_viewer_page_polls_json_api_and_uses_safe_dom_rendering() -> None:
     assert ".innerHTML" not in page
 
 
+def test_query_viewer_shows_task_summary_and_all_selected_events() -> None:
+    first = _record("trace-one:task:0", instance_id="issue-one", trajectory_id="trace-one")
+    second = _record("trace-one:task:1", instance_id="issue-one", trajectory_id="trace-one")
+    first.update(segment_summary="Locate queue policy", segment_event_indices=[1, 2, 3])
+    second.update(segment_summary="Locate pool policy", segment_event_indices=[1, 2, 3])
+
+    grouped = group_query_records([first, second])
+    page = query_viewer_page()
+
+    assert len(grouped[0]["queries"]) == 2
+    assert [query["segment_summary"] for query in grouped[0]["queries"]] == [
+        "Locate queue policy",
+        "Locate pool policy",
+    ]
+    assert "record.segment_event_indices" in page
+    assert "item.query.segment_summary" in page
+
+
 def test_query_file_viewer_rereads_the_file_for_each_api_request(tmp_path: Path) -> None:
     path = tmp_path / "queries.jsonl"
     first_record = _record("trace-one:2", instance_id="issue-one", trajectory_id="trace-one")
