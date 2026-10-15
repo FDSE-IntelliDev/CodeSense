@@ -1,6 +1,6 @@
 # Open-SWE Java Trace 搜索任务分片 Benchmark 设计
 
-> 状态：待审核；仅设计，尚未实现
+> 状态：已实现首版；真实 trace 的任务边界与 query/gold 质量待扩大样本审核
 >
 > 日期：2026-10-15
 >
