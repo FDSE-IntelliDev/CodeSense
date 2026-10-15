@@ -60,22 +60,30 @@ def supervise_search_task(
         for candidate in parse_episode_candidates(episode, case.repo):
             candidate_files.setdefault(candidate.file, None)
 
-    gold: dict[str, list[str]] = {}
+    gold_functions: dict[str, list[str]] = {}
+    gold_classes: dict[str, list[str]] = {}
     evidence: list[UsageEvidence] = []
     for item in scored:
         evidence.extend(item.usage_evidence)
         for answer in item.answer:
-            functions = gold.setdefault(answer.file, [])
+            functions = gold_functions.setdefault(answer.file, [])
+            classes = gold_classes.setdefault(answer.file, [])
             for function in answer.functions:
                 if function not in functions:
                     functions.append(function)
-    if not gold:
+            for class_name in answer.classes:
+                if class_name not in classes:
+                    classes.append(class_name)
+    if not gold_functions:
         return None
 
     return SupervisedTask(
-        answer=tuple(CodeLocation(file, tuple(functions)) for file, functions in gold.items()),
+        answer=tuple(
+            CodeLocation(file, tuple(functions), tuple(gold_classes[file]))
+            for file, functions in gold_functions.items()
+        ),
         candidate_answers=tuple(
-            CodeLocation(file, ()) for file in candidate_files if file not in gold
+            CodeLocation(file, ()) for file in candidate_files if file not in gold_functions
         ),
         usage_evidence=tuple(dict.fromkeys(evidence)),
         search_event_indices=tuple(dict.fromkeys(episode.anchor_event for episode in episodes)),

@@ -130,6 +130,14 @@ class PendingFunction:
     read_event_index: int
 
 
+@dataclass(frozen=True, slots=True)
+class PendingClass:
+    file: str
+    class_name: str
+    producer_position: int
+    read_event_index: int
+
+
 def is_search_event(event: TraceEvent) -> bool:
     """Return whether an assistant event contains at least one search call."""
     if event.role.lower() in {"system", "user", "tool"}:
@@ -352,6 +360,14 @@ def supervise_search_episodes(
                         for function in item.functions
                     )
                 ),
+                tuple(
+                    dict.fromkeys(
+                        class_name
+                        for item in items
+                        if item.file == candidate.file
+                        for class_name in item.classes
+                    )
+                ),
             )
             for candidate in episode.candidates
             if candidate.file in gold_files
@@ -430,6 +446,7 @@ def _collect_grounded_evidence(
 ) -> None:
     """Collect file evidence and confirm only functions read before later use."""
     pending: list[PendingFunction] = []
+    pending_classes: list[PendingClass] = []
 
     for event in events:
         if allowed_event_ids is not None and event.index not in allowed_event_ids:
@@ -451,20 +468,25 @@ def _collect_grounded_evidence(
 
         action = _event_action(event)
         matched = _match_candidate(action, [item[1] for item in latest.values()])
+        class_matches = _pending_class_matches(action, event.index, latest, pending_classes)
         if kind == "searched":
             matched = tuple(
                 dict.fromkeys(
                     (
                         *matched,
                         *_pending_search_candidates(action, event.index, latest, pending),
+                        *(latest[file][1] for file in class_matches),
                     )
                 )
             )
         if kind is None:
             matched = tuple(
                 candidate
-                for candidate in matched
+                for candidate in dict.fromkeys(
+                    (*matched, *(latest[file][1] for file in class_matches))
+                )
                 if _is_qualified_reference(action, candidate)
+                or candidate.file in class_matches
                 or _mentions_pending_function(
                     action,
                     candidate.file,
@@ -487,7 +509,10 @@ def _collect_grounded_evidence(
                 read_span,
                 grounder,
             )
-            item = UsageEvidence(owned.file, confirmed, event.index, kind)
+            confirmed_classes = _confirmed_pending_classes(
+                action, owned.file, position, event.index, pending_classes, class_matches, grounder
+            )
+            item = UsageEvidence(owned.file, confirmed, event.index, kind, confirmed_classes)
             if item not in evidence[position]:
                 evidence[position].append(item)
 
@@ -500,6 +525,12 @@ def _collect_grounded_evidence(
                     )
                     if candidate_function not in pending:
                         pending.append(candidate_function)
+                for class_name in grounder.classes_in_range(
+                    owned.file, read_span.start_line, read_span.end_line
+                ):
+                    candidate_class = PendingClass(owned.file, class_name, position, event.index)
+                    if candidate_class not in pending_classes:
+                        pending_classes.append(candidate_class)
 
     final = _final_answer(events) if include_final_answer else None
     if final is None or not _FINAL_POSITIVE.search(final[1]):
@@ -735,6 +766,52 @@ def _confirmed_pending_functions(
 
     requested = [item.function for item in eligible if item.function in names]
     return grounder.existing_functions(file, requested)
+
+
+def _pending_class_matches(
+    action: str,
+    event_index: int,
+    latest: Mapping[str, tuple[int, CandidateLocation]],
+    pending: Sequence[PendingClass],
+) -> dict[str, tuple[str, ...]]:
+    """Resolve class-name-only references when one current file owns the name."""
+    eligible = [
+        item
+        for item in pending
+        if item.read_event_index < event_index
+        and item.file in latest
+        and latest[item.file][0] == item.producer_position
+        and re.search(rf"(?<![\w$]){re.escape(item.class_name)}(?![\w$])", action)
+    ]
+    owners: dict[str, set[str]] = defaultdict(set)
+    for item in eligible:
+        owners[item.class_name].add(item.file)
+    matched: dict[str, list[str]] = defaultdict(list)
+    for item in eligible:
+        if len(owners[item.class_name]) == 1 and item.class_name not in matched[item.file]:
+            matched[item.file].append(item.class_name)
+    return {file: tuple(names) for file, names in matched.items()}
+
+
+def _confirmed_pending_classes(
+    action: str,
+    file: str,
+    producer_position: int,
+    event_index: int,
+    pending: Sequence[PendingClass],
+    class_matches: Mapping[str, tuple[str, ...]],
+    grounder: FunctionGrounder,
+) -> tuple[str, ...]:
+    """Confirm only classes read earlier under this still-current producer."""
+    names = (
+        item.class_name
+        for item in pending
+        if item.file == file
+        and item.producer_position == producer_position
+        and item.read_event_index < event_index
+        and (_mentions_exact_file(action, file) or item.class_name in class_matches.get(file, ()))
+    )
+    return grounder.existing_classes(file, names)
 
 
 def _mentions_pending_function(

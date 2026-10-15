@@ -507,6 +507,65 @@ def test_strict_grounding_does_not_let_one_view_confirm_itself(tmp_path: Path) -
     assert episode.answer == (CodeLocation("src/main/java/Foo.java", ()),)
 
 
+def test_class_gold_requires_later_independent_use_after_declaration_read(tmp_path: Path) -> None:
+    file = "src/main/java/Dfp.java"
+    path = tmp_path / file
+    path.parent.mkdir(parents=True)
+    path.write_text("\n" * 104 + "public class Dfp {}\n", encoding="utf-8")
+    events = (
+        TraceEvent(0, "assistant", "", "grep", f"grep -n Dfp {file}"),
+        TraceEvent(1, "tool", "", "grep", tool_output="105:public class Dfp {}"),
+        TraceEvent(2, "assistant", "", "view", f'{{"path":"{file}","view_range":[100,115]}}'),
+        TraceEvent(3, "assistant", "Dfp controls the numeric representation."),
+    )
+    case = _trace_case(events)
+    grounder = FunctionGrounder(tmp_path)
+
+    read_only = supervise_search_episodes(_trace_case(events[:3]), grounder=grounder).episodes[0]
+    confirmed = supervise_search_episodes(case, grounder=grounder).episodes[0]
+
+    assert read_only.answer == (CodeLocation(file, ()),)
+    assert confirmed.answer == (CodeLocation(file, (), ("Dfp",)),)
+    assert confirmed.usage_evidence[-1].classes == ("Dfp",)
+
+
+@pytest.mark.parametrize(
+    "later_event",
+    [
+        TraceEvent(3, "tool", "", "view", tool_output="Dfp is here"),
+        _finish_event("Changed src/main/java/Foo.java and Foo.", index=3),
+    ],
+)
+def test_class_gold_ignores_tool_output_and_finish(tmp_path: Path, later_event: TraceEvent) -> None:
+    events = (*_foo_search(), _foo_view(2, 2), later_event)
+
+    episode = supervise_search_episodes(
+        _trace_case(events), grounder=_strict_grounder(tmp_path)
+    ).episodes[0]
+
+    assert episode.answer == (CodeLocation("src/main/java/Foo.java", ()),)
+
+
+def test_class_gold_rejects_method_only_read_and_replaced_producer(tmp_path: Path) -> None:
+    grounder = _strict_grounder(tmp_path)
+    method_only = (*_foo_search(), _foo_view(3, 5), TraceEvent(3, "assistant", "Foo matters."))
+    replaced = (
+        *_foo_search(),
+        _foo_view(2, 2),
+        TraceEvent(3, "assistant", "", "rg", "rg second src/main/java"),
+        TraceEvent(4, "tool", "", "rg", tool_output="src/main/java/Foo.java"),
+        TraceEvent(5, "assistant", "Foo matters."),
+    )
+
+    assert supervise_search_episodes(_trace_case(method_only), grounder=grounder).episodes[
+        0
+    ].answer == (CodeLocation("src/main/java/Foo.java", ()),)
+    assert all(
+        item.answer == (CodeLocation("src/main/java/Foo.java", ()),)
+        for item in supervise_search_episodes(_trace_case(replaced), grounder=grounder).episodes
+    )
+
+
 def test_strict_grounding_confirms_viewed_function_from_later_reference(
     tmp_path: Path,
 ) -> None:
