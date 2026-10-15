@@ -80,7 +80,9 @@ diff --git a/src/main/java/Navigation.java b/src/main/java/Navigation.java
     assert len(batch.queries) == 1
     payload = batch.queries[0].to_dict()
     assert payload["query_id"] == "trace-1:2"
-    assert payload["answer"] == [{"file": "src/main/java/Navigation.java", "functions": []}]
+    assert payload["answer"] == [
+        {"file": "src/main/java/Navigation.java", "functions": [], "classes": []}
+    ]
     assert payload["source_event_indices"] == [1, 2]
     assert payload["result_event_indices"] == [3]
     assert len(generator.prompts) == 1
@@ -147,9 +149,11 @@ def test_resolved_trace_becomes_episode_query_with_observed_gold() -> None:
     batch = mine_queries(case, _Generator())
     payload = batch.queries[0].to_dict()
 
-    assert payload["answer"] == [{"file": "src/main/java/Pool.java", "functions": []}]
+    assert payload["answer"] == [
+        {"file": "src/main/java/Pool.java", "functions": [], "classes": []}
+    ]
     assert payload["candidate_answers"] == [
-        {"file": "src/main/java/PoolConfig.java", "functions": []}
+        {"file": "src/main/java/PoolConfig.java", "functions": [], "classes": []}
     ]
     assert payload["query_id"] == "trace-1:2"
     assert "src/main/java/Pool.java" not in batch.queries[0].provenance["prompt"]
@@ -248,7 +252,7 @@ new file mode 100644
     payload = batch.queries[0].to_dict()
 
     assert payload["trace_answer"] == [
-        {"file": "src/main/java/Existing.java", "functions": ["update"]}
+        {"file": "src/main/java/Existing.java", "functions": ["update"], "classes": []}
     ]
     assert all(item["file"] != "src/main/java/Added.java" for item in payload["trace_answer"])
     assert "Added.java" not in batch.queries[0].provenance["prompt"]

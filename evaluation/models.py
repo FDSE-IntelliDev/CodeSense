@@ -83,9 +83,10 @@ class TraceCase:
 class CodeLocation:
     file: str
     functions: tuple[str, ...]
+    classes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
-        return {"file": self.file, "functions": list(self.functions)}
+        return {"file": self.file, "functions": list(self.functions), "classes": list(self.classes)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,11 +95,13 @@ class UsageEvidence:
     functions: tuple[str, ...]
     event_index: int
     kind: str
+    classes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
             "file": self.file,
             "functions": list(self.functions),
+            "classes": list(self.classes),
             "event_index": self.event_index,
             "kind": self.kind,
         }

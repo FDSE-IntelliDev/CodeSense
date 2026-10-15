@@ -63,7 +63,7 @@ def test_trace_case_serializes_patch_gold() -> None:
     )
 
     assert case.to_dict()["answer"] == [
-        {"file": "src/main/java/Navigation.java", "functions": ["afterCursor"]}
+        {"file": "src/main/java/Navigation.java", "functions": ["afterCursor"], "classes": []}
     ]
 
 
@@ -106,18 +106,19 @@ def test_prepared_query_serializes_source_events_and_provenance() -> None:
     assert payload["issue_statement"] == "Navigation mode can leave stale state."
     assert payload["query"].startswith("Find the logic")
     assert payload["answer"] == [
-        {"file": "src/main/java/Navigation.java", "functions": ["afterCursor"]}
+        {"file": "src/main/java/Navigation.java", "functions": ["afterCursor"], "classes": []}
     ]
     assert payload["trace_answer"] == [
-        {"file": "src/main/java/Navigation.java", "functions": ["afterCursor"]}
+        {"file": "src/main/java/Navigation.java", "functions": ["afterCursor"], "classes": []}
     ]
     assert payload["candidate_answers"] == [
-        {"file": "src/main/java/PageState.java", "functions": []}
+        {"file": "src/main/java/PageState.java", "functions": [], "classes": []}
     ]
     assert payload["usage_evidence"] == [
         {
             "file": "src/main/java/Navigation.java",
             "functions": ["afterCursor"],
+            "classes": [],
             "event_index": 3,
             "kind": "opened",
         }
@@ -133,6 +134,22 @@ def test_prepared_query_serializes_source_events_and_provenance() -> None:
     }
     assert "searches" not in payload
     assert "final_answer" not in payload
+
+
+def test_code_location_and_usage_evidence_keep_positional_compatibility_with_classes() -> None:
+    old_location = CodeLocation("src/main/java/Foo.java", ("run",))
+    old_evidence = UsageEvidence("src/main/java/Foo.java", ("run",), 3, "opened")
+
+    assert old_location.to_dict() == {
+        "file": "src/main/java/Foo.java",
+        "functions": ["run"],
+        "classes": [],
+    }
+    assert old_evidence.to_dict()["classes"] == []
+    assert CodeLocation("src/main/java/Foo.java", (), ("Foo",)).to_dict()["classes"] == ["Foo"]
+    assert UsageEvidence("src/main/java/Foo.java", (), 4, "referenced", ("Foo",)).to_dict()[
+        "classes"
+    ] == ["Foo"]
 
 
 def test_prepared_query_defaults_trace_answer_to_empty() -> None:
