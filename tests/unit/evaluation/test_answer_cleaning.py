@@ -115,17 +115,21 @@ def test_clean_record_degrades_when_java_scanner_fails(
 ) -> None:
     repo = _write_repo(tmp_path)
     file = "src/main/java/com/amihaiemil/eoyaml/ReadPlainScalarValue.java"
-    record = {"answer": [{"file": file, "functions": ["value"]}]}
+    record = {
+        "answer": [{"file": file, "functions": ["value"], "classes": ["ReadPlainScalarValue"]}]
+    }
 
-    def fail_scan(source: str) -> set[str]:
-        raise RuntimeError("scanner unavailable")
+    class BrokenScanner:
+        def scan(self, source: str) -> object:
+            raise RuntimeError("scanner unavailable")
 
-    monkeypatch.setattr(answer_cleaning, "declared_functions", fail_scan)
+    monkeypatch.setattr(answer_cleaning.JavaDeclarationScanner, "for_java", lambda: BrokenScanner())
 
     cleaned = clean_record(record, repo)
 
     assert cleaned["answer"][0]["file_exist"] is True
     assert cleaned["answer"][0]["function_exist"] == {"value": False}
+    assert cleaned["answer"][0]["class_exist"] == {"ReadPlainScalarValue": False}
 
 
 def test_clean_record_annotates_all_three_answer_fields(tmp_path: Path) -> None:
@@ -142,3 +146,37 @@ def test_clean_record_annotates_all_three_answer_fields(tmp_path: Path) -> None:
     assert cleaned["answer"][0]["function_exist"] == {"value": True, "ghost1": False}
     assert cleaned["trace_answer"][0]["function_exist"] == {"ghost2": False}
     assert cleaned["candidate_answers"][0]["function_exist"] == {"value": True}
+
+
+def test_clean_record_marks_class_existence_in_all_answer_fields(tmp_path: Path) -> None:
+    repo = _write_repo(tmp_path)
+    file = "src/main/java/com/amihaiemil/eoyaml/ReadPlainScalarValue.java"
+    interface_file = "src/main/java/com/amihaiemil/eoyaml/Service.java"
+    (repo / interface_file).write_text("interface Service {}", encoding="utf-8")
+    record = {
+        "answer": [
+            {"file": file, "functions": ["value"], "classes": ["ReadPlainScalarValue", "Missing"]}
+        ],
+        "trace_answer": [{"file": interface_file, "functions": [], "classes": ["Service"]}],
+        "candidate_answers": [{"file": file, "functions": [], "classes": ["ReadPlainScalarValue"]}],
+    }
+
+    cleaned = clean_record(record, repo)
+
+    assert cleaned["answer"][0]["class_exist"] == {
+        "ReadPlainScalarValue": True,
+        "Missing": False,
+    }
+    assert cleaned["trace_answer"][0]["class_exist"] == {"Service": False}
+    assert cleaned["candidate_answers"][0]["class_exist"] == {"ReadPlainScalarValue": True}
+    assert record["answer"][0]["classes"] == ["ReadPlainScalarValue", "Missing"]
+
+
+def test_clean_record_preserves_old_jsonl_without_classes(tmp_path: Path) -> None:
+    repo = _write_repo(tmp_path)
+    record = {"answer": [{"file": "src/main/java/DoesNotExist.java", "functions": []}]}
+
+    location = clean_record(record, repo)["answer"][0]
+
+    assert "classes" not in location
+    assert location["class_exist"] == {}

@@ -139,3 +139,47 @@ def test_task_requires_read_and_confirmation_inside_segment(tmp_path: Path) -> N
     assert read_only.answer == (CodeLocation("src/main/java/Foo.java", ()),)
     assert confirm_only is not None
     assert confirm_only.answer == (CodeLocation("src/main/java/Foo.java", ()),)
+
+
+def test_task_merges_confirmed_class_from_one_search_without_promoting_candidate(
+    tmp_path: Path,
+) -> None:
+    events = (
+        *_search(0, "src/main/java/Foo.java\nsrc/main/java/Unused.java"),
+        _view(2, 1, 1),
+        TraceEvent(3, "assistant", "Foo is responsible for this behavior."),
+        *_search(4, "src/main/java/Foo.java"),
+        _view(6, 2, 4),
+        TraceEvent(7, "assistant", "Foo.alpha matters in src/main/java/Foo.java."),
+    )
+
+    task = supervise_search_task(
+        _case(events),
+        SearchTaskSegment(tuple(range(8)), "Find Foo behavior"),
+        grounder=_grounder(tmp_path),
+    )
+
+    assert task is not None
+    assert task.answer == (CodeLocation("src/main/java/Foo.java", ("alpha",), ("Foo",)),)
+    assert task.candidate_answers == (CodeLocation("src/main/java/Unused.java", ()),)
+
+
+def test_task_does_not_use_class_confirmation_outside_segment(tmp_path: Path) -> None:
+    events = (
+        *_search(0, "src/main/java/Foo.java"),
+        _view(2, 1, 1),
+        TraceEvent(3, "assistant", "src/main/java/Foo.java Foo controls this behavior."),
+    )
+    grounder = _grounder(tmp_path)
+
+    read_only = supervise_search_task(
+        _case(events), SearchTaskSegment((0, 1, 2), "Read Foo"), grounder=grounder
+    )
+    confirm_only = supervise_search_task(
+        _case(events), SearchTaskSegment((0, 1, 3), "Mention Foo"), grounder=grounder
+    )
+
+    assert read_only is not None
+    assert read_only.answer == (CodeLocation("src/main/java/Foo.java", ()),)
+    assert confirm_only is not None
+    assert confirm_only.answer == (CodeLocation("src/main/java/Foo.java", ()),)

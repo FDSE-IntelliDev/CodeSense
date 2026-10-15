@@ -39,6 +39,7 @@ _SEARCH_TOOLS = {
     "symbol_search",
 }
 _COMMAND_KEYS = ("command", "cmd", "shell")
+_INPUT_PATH_KEYS = ("path", "file_path", "file")
 _EDIT_BODY_KEYS = ("new_str", "patch", "content", "file_text")
 _JAVA_LOCATION = re.compile(
     r"(?P<path>(?:[A-Za-z]:)?(?:/|\.?\.?/)?[^\s:,\"']+\.java)"
@@ -66,6 +67,13 @@ _FINAL_NEGATIVE = re.compile(
     r"\b(?:already exists?|existing|not changed|remain(?:s|ed)? unchanged|unchanged)\b",
     re.I,
 )
+_RESULT_STATUS = re.compile(
+    r"^(?:no (?:matches?|results?)(?: found)?|0 (?:matches?|results?)|"
+    r"error\b|fatal\b|permission denied\b|"
+    r"\S+:\s+.*?:\s*(?:permission denied|no such file|error\b))",
+    re.I,
+)
+_UNQUALIFIED_LINE = re.compile(r"^(?P<line>\d+):\s?(?P<text>.*)$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +127,14 @@ class ReadSpan:
 class PendingFunction:
     file: str
     function: str
+    producer_position: int
+    read_event_index: int
+
+
+@dataclass(frozen=True, slots=True)
+class PendingClass:
+    file: str
+    class_name: str
     producer_position: int
     read_event_index: int
 
@@ -179,7 +195,10 @@ def parse_episode_candidates(episode: SearchEpisode, repo: str) -> tuple[Candida
     allow_functions = episode.tool_call.name.lower() != "find"
     for event in episode.result_events:
         for raw_line in (event.tool_output or event.text).splitlines():
-            match = _JAVA_LOCATION.search(raw_line.strip())
+            stripped = raw_line.strip()
+            if _non_hit_line(stripped):
+                continue
+            match = _JAVA_LOCATION.search(stripped)
             if not match:
                 continue
             file = _normalize_java_path(match.group("path"))
@@ -197,7 +216,107 @@ def parse_episode_candidates(episode: SearchEpisode, repo: str) -> tuple[Candida
                 line=previous.line if previous and previous.line is not None else line,
                 raw_result=previous.raw_result if previous else raw_line.strip(),
             )
-    return tuple(by_file.values())
+    if by_file:
+        return tuple(by_file.values())
+
+    # Tool output may omit the file when the search targeted one explicit file.
+    paths = _input_java_files(episode.tool_call)
+    if len(paths) != 1:
+        return ()
+    lines = [
+        line.strip()
+        for event in episode.result_events
+        for line in (event.tool_output or event.text).splitlines()
+        if line.strip() and not _non_hit_line(line.strip())
+    ]
+    if not lines:
+        return ()
+    first = _UNQUALIFIED_LINE.match(lines[0])
+    functions = (
+        tuple(
+            dict.fromkeys(
+                function
+                for line in lines
+                if (function := _declared_function(_UNQUALIFIED_LINE.sub(r"\g<text>", line)))
+            )
+        )
+        if allow_functions
+        else ()
+    )
+    return (
+        CandidateLocation(
+            paths[0],
+            functions,
+            int(first.group("line")) if first else None,
+            lines[0],
+        ),
+    )
+
+
+def _non_hit_line(line: str) -> bool:
+    """Reject status text and structured empty results before input-path fallback."""
+    if _RESULT_STATUS.match(line):
+        return True
+    if not line.startswith(("[", "{")):
+        return False
+    try:
+        value = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    if value == []:
+        return True
+    return isinstance(value, dict) and (
+        bool(value.get("error"))
+        or any(value.get(key) == [] for key in ("results", "matches", "hits"))
+    )
+
+
+def _input_java_files(call: ToolCall) -> tuple[str, ...]:
+    """Read unambiguous file arguments; never execute a trace command."""
+    value = _action_mapping(call.arguments or "")
+    raw_paths: list[str] = []
+    commands: list[str] = []
+    if value is not None:
+        raw_paths.extend(value[key] for key in _INPUT_PATH_KEYS if isinstance(value.get(key), str))
+        commands.extend(value[key] for key in _COMMAND_KEYS if isinstance(value.get(key), str))
+    else:
+        commands.append(call.arguments or "")
+
+    for command in commands:
+        try:
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        in_search = False
+        seen_pattern = False
+        for token in tokens:
+            if token in {"&&", "||", ";", "|"}:
+                in_search = False
+                seen_pattern = False
+                continue
+            if not in_search:
+                in_search = token.lower() in _SEARCH_TOOLS
+                continue
+            if token.startswith("-"):
+                continue
+            # An apparent filename before the search pattern may itself be
+            # that pattern. Shell fallback therefore requires a prior term.
+            if seen_pattern and "/" in token and token.endswith(".java"):
+                raw_paths.append(token)
+            else:
+                seen_pattern = True
+
+    found: list[str] = []
+    for path in raw_paths:
+        if any(char in path for char in "*?[]{}"):
+            continue
+        normalized = _normalize_java_path(path)
+        if normalized and _is_production_java(normalized) and normalized not in found:
+            found.append(normalized)
+    return tuple(found)
 
 
 def supervise_search_episodes(
@@ -258,6 +377,14 @@ def supervise_search_episodes(
                         for item in items
                         if item.file == candidate.file
                         for function in item.functions
+                    )
+                ),
+                tuple(
+                    dict.fromkeys(
+                        class_name
+                        for item in items
+                        if item.file == candidate.file
+                        for class_name in item.classes
                     )
                 ),
             )
@@ -338,6 +465,7 @@ def _collect_grounded_evidence(
 ) -> None:
     """Collect file evidence and confirm only functions read before later use."""
     pending: list[PendingFunction] = []
+    pending_classes: list[PendingClass] = []
 
     for event in events:
         if allowed_event_ids is not None and event.index not in allowed_event_ids:
@@ -359,20 +487,25 @@ def _collect_grounded_evidence(
 
         action = _event_action(event)
         matched = _match_candidate(action, [item[1] for item in latest.values()])
+        class_matches = _pending_class_matches(action, event.index, latest, pending_classes)
         if kind == "searched":
             matched = tuple(
                 dict.fromkeys(
                     (
                         *matched,
                         *_pending_search_candidates(action, event.index, latest, pending),
+                        *(latest[file][1] for file in class_matches),
                     )
                 )
             )
         if kind is None:
             matched = tuple(
                 candidate
-                for candidate in matched
+                for candidate in dict.fromkeys(
+                    (*matched, *(latest[file][1] for file in class_matches))
+                )
                 if _is_qualified_reference(action, candidate)
+                or candidate.file in class_matches
                 or _mentions_pending_function(
                     action,
                     candidate.file,
@@ -395,7 +528,10 @@ def _collect_grounded_evidence(
                 read_span,
                 grounder,
             )
-            item = UsageEvidence(owned.file, confirmed, event.index, kind)
+            confirmed_classes = _confirmed_pending_classes(
+                action, owned.file, position, event.index, pending_classes, class_matches, grounder
+            )
+            item = UsageEvidence(owned.file, confirmed, event.index, kind, confirmed_classes)
             if item not in evidence[position]:
                 evidence[position].append(item)
 
@@ -408,6 +544,12 @@ def _collect_grounded_evidence(
                     )
                     if candidate_function not in pending:
                         pending.append(candidate_function)
+                for class_name in grounder.classes_in_range(
+                    owned.file, read_span.start_line, read_span.end_line
+                ):
+                    candidate_class = PendingClass(owned.file, class_name, position, event.index)
+                    if candidate_class not in pending_classes:
+                        pending_classes.append(candidate_class)
 
     final = _final_answer(events) if include_final_answer else None
     if final is None or not _FINAL_POSITIVE.search(final[1]):
@@ -643,6 +785,52 @@ def _confirmed_pending_functions(
 
     requested = [item.function for item in eligible if item.function in names]
     return grounder.existing_functions(file, requested)
+
+
+def _pending_class_matches(
+    action: str,
+    event_index: int,
+    latest: Mapping[str, tuple[int, CandidateLocation]],
+    pending: Sequence[PendingClass],
+) -> dict[str, tuple[str, ...]]:
+    """Resolve class-name-only references when one current file owns the name."""
+    eligible = [
+        item
+        for item in pending
+        if item.read_event_index < event_index
+        and item.file in latest
+        and latest[item.file][0] == item.producer_position
+        and re.search(rf"(?<![\w$]){re.escape(item.class_name)}(?![\w$])", action)
+    ]
+    owners: dict[str, set[str]] = defaultdict(set)
+    for item in eligible:
+        owners[item.class_name].add(item.file)
+    matched: dict[str, list[str]] = defaultdict(list)
+    for item in eligible:
+        if len(owners[item.class_name]) == 1 and item.class_name not in matched[item.file]:
+            matched[item.file].append(item.class_name)
+    return {file: tuple(names) for file, names in matched.items()}
+
+
+def _confirmed_pending_classes(
+    action: str,
+    file: str,
+    producer_position: int,
+    event_index: int,
+    pending: Sequence[PendingClass],
+    class_matches: Mapping[str, tuple[str, ...]],
+    grounder: FunctionGrounder,
+) -> tuple[str, ...]:
+    """Confirm only classes read earlier under this still-current producer."""
+    names = (
+        item.class_name
+        for item in pending
+        if item.file == file
+        and item.producer_position == producer_position
+        and item.read_event_index < event_index
+        and (_mentions_exact_file(action, file) or item.class_name in class_matches.get(file, ()))
+    )
+    return grounder.existing_classes(file, names)
 
 
 def _mentions_pending_function(

@@ -175,6 +175,14 @@ def test_query_viewer_shows_task_summary_and_all_selected_events() -> None:
     assert "item.query.segment_summary" in page
 
 
+def test_query_viewer_renders_only_serialized_class_answers() -> None:
+    page = query_viewer_page()
+
+    assert "sequence(location.classes)" in page
+    assert "class " in page
+    assert "pending_classes" not in page
+
+
 def test_query_file_viewer_rereads_the_file_for_each_api_request(tmp_path: Path) -> None:
     path = tmp_path / "queries.jsonl"
     first_record = _record("trace-one:2", instance_id="issue-one", trajectory_id="trace-one")

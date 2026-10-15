@@ -15,7 +15,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 INPUT = str(_ROOT / "outputs/open_swe_traces/open_swe_java_sample.jsonl")
 OUTPUT_DIR = str(_ROOT / "outputs/open_swe_traces")
 OUTPUT = f"{OUTPUT_DIR}/codesense-task-query.jsonl"
-LIMIT = 0
+LIMIT = 10
 DRY_RUN = False
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 MODEL = "qwen3.7-plus"
@@ -77,7 +77,7 @@ def main() -> int:
         prompt_version=TASK_QUERY_PROMPT_VERSION,
         segmentation_prompt_version=SEGMENT_PROMPT_VERSION,
         max_segmentation_prompt_chars=MAX_SEGMENT_PROMPT_CHARS,
-        mode="task",# 改成episode则使用老版每个搜索event抽一个query
+        mode="task",  # 改成episode则使用老版每个搜索event抽一个query
         dry_run=DRY_RUN,
     )
     print(json.dumps(summary, ensure_ascii=False))
@@ -191,8 +191,6 @@ def _run_cases(
                 output.write(json.dumps(row, ensure_ascii=False) + "\n")
             skip_reasons.update(reasons)
             processed += 1
-            if processed % 10 == 0:
-                break
             written += len(rows)
             search_episodes += search_count
             eligible_episodes += eligible_count

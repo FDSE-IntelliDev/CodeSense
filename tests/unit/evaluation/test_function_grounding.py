@@ -103,4 +103,42 @@ def test_grounder_scans_each_file_once(tmp_path: Path) -> None:
 
     assert grounder.functions_in_range(java_file, 5, 5) == ("alpha",)
     assert grounder.existing_functions(java_file, ("alpha", "missing")) == ("alpha",)
+    assert grounder.classes_in_range(java_file, 2, 2) == ("Sample",)
+    assert grounder.existing_classes(java_file, ("Sample", "Missing")) == ("Sample",)
     assert scanner.calls == 1
+
+
+def test_classes_in_range_requires_declaration_line_and_class_kind(tmp_path: Path) -> None:
+    relative = "src/main/java/sample/Outer.java"
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "public class Outer {\n"
+        "    class Duplicate {}\n"
+        "    class Holder {\n"
+        "        class Duplicate {}\n"
+        "        void run() {}\n"
+        "    }\n"
+        "}\n"
+        "interface Service {}\n"
+        "enum Mode { ON }\n"
+        "record Point(int x) {}\n",
+        encoding="utf-8",
+    )
+    grounder = FunctionGrounder(tmp_path)
+
+    assert grounder.classes_in_range(relative, 1, 1) == ("Outer",)
+    assert grounder.classes_in_range(relative, 3, 3) == ("Holder",)
+    assert grounder.classes_in_range(relative, 5, 5) == ()
+    assert grounder.classes_in_range(relative, 8, 10) == ()
+    assert grounder.existing_classes(relative, ("Outer", "Holder", "Duplicate", "Service")) == (
+        "Outer",
+        "Holder",
+    )
+
+
+def test_class_grounding_rejects_missing_or_external_paths(tmp_path: Path) -> None:
+    grounder = FunctionGrounder(tmp_path)
+
+    assert grounder.classes_in_range("src/main/java/Missing.java", 1, 2) == ()
+    assert grounder.existing_classes("../Outside.java", ("Outside",)) == ()

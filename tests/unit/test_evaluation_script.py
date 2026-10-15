@@ -247,7 +247,16 @@ def test_score_reports_file_and_function_metrics_without_test_gold() -> None:
     assert {
         key: value
         for key, value in score.items()
-        if key not in {"query_plus_trace_answer", "trace_answer"}
+        if key
+        not in {
+            "query_plus_trace_answer",
+            "trace_answer",
+            "gold_classes",
+            "matched_classes",
+            "class_precision",
+            "class_recall",
+            "class_f1",
+        }
     } == {
         "gold_files": [
             "src/main/java/example/Client.java",
@@ -269,13 +278,21 @@ def test_score_reports_file_and_function_metrics_without_test_gold() -> None:
         "function_f1": pytest.approx(0.4),
     }
     assert score["query_plus_trace_answer"]["file_recall"] == 1.0
+    assert score["gold_classes"] == []
+    assert score["matched_classes"] == []
+    assert score["class_precision"] is None
+    assert score["class_recall"] is None
+    assert score["class_f1"] is None
     assert score["trace_answer"] == {
         "files": [],
         "functions": [],
+        "classes": [],
         "matched_files": [],
         "matched_functions": [],
+        "matched_classes": [],
         "file_recall": 0.0,
         "function_recall": None,
+        "class_recall": None,
     }
     assert labels == ["gold_hit", "gold_hit", "unlabeled_hit", "gold_hit"]
 
@@ -313,6 +330,124 @@ def test_score_excludes_files_and_functions_marked_absent_from_the_revision() ->
     assert metrics["matched_files"] == ["src/Present.java"]
     assert metrics["matched_functions"] == [{"file": "src/Present.java", "function": "existing"}]
     assert labels == ["gold_hit", "unlabeled_hit"]
+
+
+def test_score_matches_only_class_hits_and_filters_absent_class_gold() -> None:
+    module = _load_script()
+    answers = [
+        {
+            "file": "src/A.java",
+            "functions": [],
+            "classes": ["A", "A", "AddedLater"],
+            "class_exist": {"A": True, "AddedLater": False},
+        }
+    ]
+    hits = [
+        SimpleNamespace(file="src/A.java", name="A", kind="method"),
+        SimpleNamespace(file="src/A.java", name="A", kind="class"),
+        SimpleNamespace(file="src/Other.java", name="Other", kind="class"),
+        SimpleNamespace(file="src/Candidate.java", name="Candidate", kind="class"),
+    ]
+
+    metrics, labels = module._score(
+        hits,
+        answers,
+        candidate_answers=[{"file": "src/Candidate.java", "classes": ["Candidate"]}],
+        include_test_files=False,
+    )
+
+    assert metrics["gold_classes"] == [{"file": "src/A.java", "class": "A"}]
+    assert metrics["matched_classes"] == [{"file": "src/A.java", "class": "A"}]
+    assert metrics["class_precision"] == pytest.approx(1 / 3)
+    assert metrics["class_recall"] == 1.0
+    assert metrics["class_f1"] == pytest.approx(0.5)
+    assert metrics["file_recall"] == 1.0
+    assert labels == ["gold_hit", "gold_hit", "unlabeled_hit", "candidate_hit"]
+
+
+def test_score_augments_class_gold_with_trace_answer() -> None:
+    module = _load_script()
+    hits = [SimpleNamespace(file="src/Trace.java", name="Trace", kind="class")]
+
+    metrics, _ = module._score(
+        hits,
+        [{"file": "src/Query.java", "classes": ["Query"]}],
+        candidate_answers=[],
+        trace_answers=[{"file": "src/Trace.java", "classes": ["Trace"]}],
+        include_test_files=False,
+    )
+
+    assert metrics["class_recall"] == 0.0
+    assert metrics["query_plus_trace_answer"]["class_recall"] == 0.5
+    assert metrics["trace_answer"]["classes"] == [{"file": "src/Trace.java", "class": "Trace"}]
+    assert metrics["trace_answer"]["matched_classes"] == [
+        {"file": "src/Trace.java", "class": "Trace"}
+    ]
+
+
+def test_trace_coverage_merges_class_gold_and_matches_class_hits() -> None:
+    module = _load_script()
+    cases = [
+        {
+            "repo": "owner/repo",
+            "instance_id": "issue",
+            "trajectory_id": "trace",
+            "evaluation": {
+                "trace_answer": [{"file": "src/A.java", "classes": ["A"]}],
+                "routes": {
+                    "lexical": {
+                        "route_fidelity": True,
+                        "metrics": {},
+                        "hits": [{"file": "src/A.java", "name": "A", "kind": "class"}],
+                    }
+                },
+            },
+        }
+    ]
+
+    coverage = module._trace_coverage(cases, ("lexical",), include_test_files=False)
+
+    assert coverage[0]["trace_answer"] == [
+        {"file": "src/A.java", "functions": [], "classes": ["A"]}
+    ]
+    assert coverage[0]["routes"]["lexical"]["matched_classes"] == [
+        {"file": "src/A.java", "class": "A"}
+    ]
+    assert coverage[0]["routes"]["lexical"]["class_recall"] == 1.0
+
+
+def test_summary_averages_class_metrics_and_trace_coverage() -> None:
+    module = _load_script()
+    cases = [
+        {
+            "evaluation": {
+                "routes": {
+                    "lexical": {
+                        "route_fidelity": True,
+                        "metrics": {
+                            "class_precision": 0.5,
+                            "class_recall": 1.0,
+                            "class_f1": 2 / 3,
+                            "query_plus_trace_answer": {
+                                "class_precision": 0.25,
+                                "class_recall": 0.5,
+                                "class_f1": 1 / 3,
+                            },
+                        },
+                    }
+                }
+            }
+        }
+    ]
+    trace_coverage = [{"routes": {"lexical": {"class_recall": 0.75}}}]
+
+    summary = module._summarize(cases, ("lexical",), trace_coverage=trace_coverage)["lexical"]
+
+    assert summary["class_precision"] == 0.5
+    assert summary["class_recall"] == 1.0
+    assert summary["class_f1"] == pytest.approx(2 / 3)
+    assert summary["query_plus_trace_answer"]["class_f1"] == pytest.approx(1 / 3)
+    assert summary["trace_answer_coverage"]["class_recall"] == 0.75
 
 
 def test_evaluate_query_skips_when_all_primary_files_are_marked_absent() -> None:
@@ -414,10 +549,13 @@ def test_score_keeps_query_metrics_and_adds_trace_answer_bonus_metrics() -> None
             {"file": "src/Query.java", "function": "traceOnlyMethod"},
             {"file": "src/Trace.java", "function": "traceMethod"},
         ],
+        "classes": [],
         "matched_files": ["src/Query.java", "src/Trace.java"],
         "matched_functions": [{"file": "src/Trace.java", "function": "traceMethod"}],
+        "matched_classes": [],
         "file_recall": 1.0,
         "function_recall": 0.5,
+        "class_recall": None,
     }
     assert labels == ["gold_hit", "trace_answer_hit", "candidate_hit", "unlabeled_hit"]
 
@@ -659,7 +797,10 @@ def test_trace_coverage_includes_fallbacks_in_end_to_end_coverage() -> None:
             "instance_id": "issue-1",
             "trajectory_id": "trace-1",
             "query_count": 2,
-            "trace_answer": trace_answer,
+            "trace_answer": [
+                {"file": "src/A.java", "functions": ["a"], "classes": []},
+                {"file": "src/B.java", "functions": ["b"], "classes": []},
+            ],
             "routes": {
                 "planned": {
                     "completed_queries": 2,
@@ -669,8 +810,10 @@ def test_trace_coverage_includes_fallbacks_in_end_to_end_coverage() -> None:
                         {"file": "src/A.java", "function": "a"},
                         {"file": "src/B.java", "function": "b"},
                     ],
+                    "matched_classes": [],
                     "file_recall": 1.0,
                     "function_recall": 1.0,
+                    "class_recall": None,
                 },
                 "codegen": {
                     "completed_queries": 2,
@@ -680,8 +823,10 @@ def test_trace_coverage_includes_fallbacks_in_end_to_end_coverage() -> None:
                         {"file": "src/A.java", "function": "a"},
                         {"file": "src/B.java", "function": "b"},
                     ],
+                    "matched_classes": [],
                     "file_recall": 1.0,
                     "function_recall": 1.0,
+                    "class_recall": None,
                 },
             },
         }
@@ -692,11 +837,13 @@ def test_trace_coverage_includes_fallbacks_in_end_to_end_coverage() -> None:
         "traces": 1,
         "file_recall": 1.0,
         "function_recall": 1.0,
+        "class_recall": None,
     }
     assert summary["codegen"]["trace_answer_coverage"] == {
         "traces": 1,
         "file_recall": 1.0,
         "function_recall": 1.0,
+        "class_recall": None,
     }
 
 

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from evaluation.function_grounding import FunctionGrounder
 from evaluation.models import CodeLocation, ToolCall, TraceCase, TraceEvent
 from evaluation.trace_search import (
@@ -132,6 +134,13 @@ def _episode_with_output(output: str) -> SearchEpisode:
     return SearchEpisode(2, action, call, (action,), (result,), call.arguments or "")
 
 
+def _episode_with_call(name: str, arguments: str, output: str) -> SearchEpisode:
+    call = ToolCall("search-a", name, arguments)
+    action = TraceEvent(2, "assistant", "", tool_calls=(call,))
+    result = TraceEvent(3, "tool", "", tool_output=output, tool_call_id="search-a")
+    return SearchEpisode(2, action, call, (action,), (result,), arguments)
+
+
 def test_parse_candidates_normalizes_workspace_paths_and_declarations() -> None:
     raw = (
         "/workspace/open-feature__java-sdk__1.0/src/main/java/dev/Client.java:42: "
@@ -161,6 +170,69 @@ def test_parse_candidates_excludes_tests_and_does_not_infer_call_names() -> None
             "src/main/java/dev/Client.java:80: provider.getDoubleValue(key);",
         ),
     )
+
+
+def test_parse_candidates_prefers_output_paths() -> None:
+    episode = _episode_with_call(
+        "grep",
+        "grep -n Dfp src/main/java/Dfp.java",
+        "src/main/java/Other.java:105:public class Other {}",
+    )
+
+    assert parse_episode_candidates(episode, "acme/repo") == (
+        CandidateLocation(
+            "src/main/java/Other.java",
+            (),
+            105,
+            "src/main/java/Other.java:105:public class Other {}",
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("code_search", '{"query":"Dfp","path":"src/main/java/Dfp.java"}'),
+        ("symbol_search", '{"file_path":"src/main/java/Dfp.java","query":"Dfp"}'),
+        ("grep", "grep -n 'class Dfp' src/main/java/Dfp.java"),
+        ("bash", '{"command":"rg -n Dfp src/main/java/Dfp.java"}'),
+    ],
+)
+def test_parse_candidates_falls_back_to_unique_input_file(name: str, arguments: str) -> None:
+    raw = "105:public class Dfp {"
+    episode = _episode_with_call(name, arguments, raw)
+
+    assert parse_episode_candidates(episode, "acme/repo") == (
+        CandidateLocation("src/main/java/Dfp.java", (), 105, raw),
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "output"),
+    [
+        ("grep -n Dfp src/main/java/A.java src/main/java/B.java", "105:public class Dfp {}"),
+        ('{"path":"src/main/java/"}', "105:public class Dfp {}"),
+        ('{"path":"src/main/java/*.java"}', "105:public class Dfp {}"),
+        ('{"path":"src/test/java/DfpTest.java"}', "105:public class Dfp {}"),
+        ('{"query":"Dfp.java"}', "105:public class Dfp {}"),
+        ("rg Dfp.java src/main/java", "105:public class Dfp {}"),
+        ("cd /workspace/repo && grep src/main/java/Dfp.java", "105:public class Dfp {}"),
+        ('{"path":"src/main/java/Dfp.java"}', ""),
+        ('{"path":"src/main/java/Dfp.java"}', "No matches found"),
+        ('{"path":"src/main/java/Dfp.java"}', "No results"),
+        ('{"path":"src/main/java/Dfp.java"}', "0 results"),
+        ('{"path":"src/main/java/Dfp.java"}', "[]"),
+        ('{"path":"src/main/java/Dfp.java"}', '{"results":[]}'),
+        ('{"path":"src/main/java/Dfp.java"}', "error: permission denied"),
+        ('{"path":"src/main/java/Dfp.java"}', "rg: src/main/java/Dfp.java: Permission denied"),
+    ],
+)
+def test_parse_candidates_rejects_ambiguous_or_non_hit_fallback(
+    arguments: str, output: str
+) -> None:
+    episode = _episode_with_call("rg", arguments, output)
+
+    assert parse_episode_candidates(episode, "acme/repo") == ()
 
 
 def _trace_case(
@@ -437,6 +509,65 @@ def test_strict_grounding_does_not_let_one_view_confirm_itself(tmp_path: Path) -
     ).episodes[0]
 
     assert episode.answer == (CodeLocation("src/main/java/Foo.java", ()),)
+
+
+def test_class_gold_requires_later_independent_use_after_declaration_read(tmp_path: Path) -> None:
+    file = "src/main/java/Dfp.java"
+    path = tmp_path / file
+    path.parent.mkdir(parents=True)
+    path.write_text("\n" * 104 + "public class Dfp {}\n", encoding="utf-8")
+    events = (
+        TraceEvent(0, "assistant", "", "grep", f"grep -n Dfp {file}"),
+        TraceEvent(1, "tool", "", "grep", tool_output="105:public class Dfp {}"),
+        TraceEvent(2, "assistant", "", "view", f'{{"path":"{file}","view_range":[100,115]}}'),
+        TraceEvent(3, "assistant", "Dfp controls the numeric representation."),
+    )
+    case = _trace_case(events)
+    grounder = FunctionGrounder(tmp_path)
+
+    read_only = supervise_search_episodes(_trace_case(events[:3]), grounder=grounder).episodes[0]
+    confirmed = supervise_search_episodes(case, grounder=grounder).episodes[0]
+
+    assert read_only.answer == (CodeLocation(file, ()),)
+    assert confirmed.answer == (CodeLocation(file, (), ("Dfp",)),)
+    assert confirmed.usage_evidence[-1].classes == ("Dfp",)
+
+
+@pytest.mark.parametrize(
+    "later_event",
+    [
+        TraceEvent(3, "tool", "", "view", tool_output="Dfp is here"),
+        _finish_event("Changed src/main/java/Foo.java and Foo.", index=3),
+    ],
+)
+def test_class_gold_ignores_tool_output_and_finish(tmp_path: Path, later_event: TraceEvent) -> None:
+    events = (*_foo_search(), _foo_view(2, 2), later_event)
+
+    episode = supervise_search_episodes(
+        _trace_case(events), grounder=_strict_grounder(tmp_path)
+    ).episodes[0]
+
+    assert episode.answer == (CodeLocation("src/main/java/Foo.java", ()),)
+
+
+def test_class_gold_rejects_method_only_read_and_replaced_producer(tmp_path: Path) -> None:
+    grounder = _strict_grounder(tmp_path)
+    method_only = (*_foo_search(), _foo_view(3, 5), TraceEvent(3, "assistant", "Foo matters."))
+    replaced = (
+        *_foo_search(),
+        _foo_view(2, 2),
+        TraceEvent(3, "assistant", "", "rg", "rg second src/main/java"),
+        TraceEvent(4, "tool", "", "rg", tool_output="src/main/java/Foo.java"),
+        TraceEvent(5, "assistant", "Foo matters."),
+    )
+
+    assert supervise_search_episodes(_trace_case(method_only), grounder=grounder).episodes[
+        0
+    ].answer == (CodeLocation("src/main/java/Foo.java", ()),)
+    assert all(
+        item.answer == (CodeLocation("src/main/java/Foo.java", ()),)
+        for item in supervise_search_episodes(_trace_case(replaced), grounder=grounder).episodes
+    )
 
 
 def test_strict_grounding_confirms_viewed_function_from_later_reference(
