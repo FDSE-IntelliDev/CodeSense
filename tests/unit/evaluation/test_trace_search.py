@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from evaluation.function_grounding import FunctionGrounder
 from evaluation.models import CodeLocation, ToolCall, TraceCase, TraceEvent
 from evaluation.trace_search import (
@@ -132,6 +134,13 @@ def _episode_with_output(output: str) -> SearchEpisode:
     return SearchEpisode(2, action, call, (action,), (result,), call.arguments or "")
 
 
+def _episode_with_call(name: str, arguments: str, output: str) -> SearchEpisode:
+    call = ToolCall("search-a", name, arguments)
+    action = TraceEvent(2, "assistant", "", tool_calls=(call,))
+    result = TraceEvent(3, "tool", "", tool_output=output, tool_call_id="search-a")
+    return SearchEpisode(2, action, call, (action,), (result,), arguments)
+
+
 def test_parse_candidates_normalizes_workspace_paths_and_declarations() -> None:
     raw = (
         "/workspace/open-feature__java-sdk__1.0/src/main/java/dev/Client.java:42: "
@@ -161,6 +170,65 @@ def test_parse_candidates_excludes_tests_and_does_not_infer_call_names() -> None
             "src/main/java/dev/Client.java:80: provider.getDoubleValue(key);",
         ),
     )
+
+
+def test_parse_candidates_prefers_output_paths() -> None:
+    episode = _episode_with_call(
+        "grep",
+        "grep -n Dfp src/main/java/Dfp.java",
+        "src/main/java/Other.java:105:public class Other {}",
+    )
+
+    assert parse_episode_candidates(episode, "acme/repo") == (
+        CandidateLocation(
+            "src/main/java/Other.java",
+            (),
+            105,
+            "src/main/java/Other.java:105:public class Other {}",
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("code_search", '{"query":"Dfp","path":"src/main/java/Dfp.java"}'),
+        ("symbol_search", '{"file_path":"src/main/java/Dfp.java","query":"Dfp"}'),
+        ("grep", "grep -n 'class Dfp' src/main/java/Dfp.java"),
+        ("bash", '{"command":"rg -n Dfp src/main/java/Dfp.java"}'),
+    ],
+)
+def test_parse_candidates_falls_back_to_unique_input_file(name: str, arguments: str) -> None:
+    raw = "105:public class Dfp {"
+    episode = _episode_with_call(name, arguments, raw)
+
+    assert parse_episode_candidates(episode, "acme/repo") == (
+        CandidateLocation("src/main/java/Dfp.java", (), 105, raw),
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "output"),
+    [
+        ("grep -n Dfp src/main/java/A.java src/main/java/B.java", "105:public class Dfp {}"),
+        ('{"path":"src/main/java/"}', "105:public class Dfp {}"),
+        ('{"path":"src/main/java/*.java"}', "105:public class Dfp {}"),
+        ('{"path":"src/test/java/DfpTest.java"}', "105:public class Dfp {}"),
+        ('{"query":"Dfp.java"}', "105:public class Dfp {}"),
+        ("rg Dfp.java src/main/java", "105:public class Dfp {}"),
+        ("cd /workspace/repo && grep src/main/java/Dfp.java", "105:public class Dfp {}"),
+        ('{"path":"src/main/java/Dfp.java"}', ""),
+        ('{"path":"src/main/java/Dfp.java"}', "No matches found"),
+        ('{"path":"src/main/java/Dfp.java"}', "error: permission denied"),
+        ('{"path":"src/main/java/Dfp.java"}', "rg: src/main/java/Dfp.java: Permission denied"),
+    ],
+)
+def test_parse_candidates_rejects_ambiguous_or_non_hit_fallback(
+    arguments: str, output: str
+) -> None:
+    episode = _episode_with_call("rg", arguments, output)
+
+    assert parse_episode_candidates(episode, "acme/repo") == ()
 
 
 def _trace_case(

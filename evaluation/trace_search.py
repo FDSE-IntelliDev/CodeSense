@@ -39,6 +39,7 @@ _SEARCH_TOOLS = {
     "symbol_search",
 }
 _COMMAND_KEYS = ("command", "cmd", "shell")
+_INPUT_PATH_KEYS = ("path", "file_path", "file")
 _EDIT_BODY_KEYS = ("new_str", "patch", "content", "file_text")
 _JAVA_LOCATION = re.compile(
     r"(?P<path>(?:[A-Za-z]:)?(?:/|\.?\.?/)?[^\s:,\"']+\.java)"
@@ -66,6 +67,12 @@ _FINAL_NEGATIVE = re.compile(
     r"\b(?:already exists?|existing|not changed|remain(?:s|ed)? unchanged|unchanged)\b",
     re.I,
 )
+_RESULT_STATUS = re.compile(
+    r"^(?:no matches?(?: found)?|0 matches?|error\b|fatal\b|permission denied\b|"
+    r"\S+:\s+.*?:\s*(?:permission denied|no such file|error\b))",
+    re.I,
+)
+_UNQUALIFIED_LINE = re.compile(r"^(?P<line>\d+):\s?(?P<text>.*)$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,7 +186,10 @@ def parse_episode_candidates(episode: SearchEpisode, repo: str) -> tuple[Candida
     allow_functions = episode.tool_call.name.lower() != "find"
     for event in episode.result_events:
         for raw_line in (event.tool_output or event.text).splitlines():
-            match = _JAVA_LOCATION.search(raw_line.strip())
+            stripped = raw_line.strip()
+            if _RESULT_STATUS.match(stripped):
+                continue
+            match = _JAVA_LOCATION.search(stripped)
             if not match:
                 continue
             file = _normalize_java_path(match.group("path"))
@@ -197,7 +207,89 @@ def parse_episode_candidates(episode: SearchEpisode, repo: str) -> tuple[Candida
                 line=previous.line if previous and previous.line is not None else line,
                 raw_result=previous.raw_result if previous else raw_line.strip(),
             )
-    return tuple(by_file.values())
+    if by_file:
+        return tuple(by_file.values())
+
+    # Tool output may omit the file when the search targeted one explicit file.
+    paths = _input_java_files(episode.tool_call)
+    if len(paths) != 1:
+        return ()
+    lines = [
+        line.strip()
+        for event in episode.result_events
+        for line in (event.tool_output or event.text).splitlines()
+        if line.strip() and not _RESULT_STATUS.match(line.strip())
+    ]
+    if not lines:
+        return ()
+    first = _UNQUALIFIED_LINE.match(lines[0])
+    functions = (
+        tuple(
+            dict.fromkeys(
+                function
+                for line in lines
+                if (function := _declared_function(_UNQUALIFIED_LINE.sub(r"\g<text>", line)))
+            )
+        )
+        if allow_functions
+        else ()
+    )
+    return (
+        CandidateLocation(
+            paths[0],
+            functions,
+            int(first.group("line")) if first else None,
+            lines[0],
+        ),
+    )
+
+
+def _input_java_files(call: ToolCall) -> tuple[str, ...]:
+    """Read unambiguous file arguments; never execute a trace command."""
+    value = _action_mapping(call.arguments or "")
+    raw_paths: list[str] = []
+    commands: list[str] = []
+    if value is not None:
+        raw_paths.extend(value[key] for key in _INPUT_PATH_KEYS if isinstance(value.get(key), str))
+        commands.extend(value[key] for key in _COMMAND_KEYS if isinstance(value.get(key), str))
+    else:
+        commands.append(call.arguments or "")
+
+    for command in commands:
+        try:
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            tokens = list(lexer)
+        except ValueError:
+            continue
+        in_search = False
+        seen_pattern = False
+        for token in tokens:
+            if token in {"&&", "||", ";", "|"}:
+                in_search = False
+                seen_pattern = False
+                continue
+            if not in_search:
+                in_search = token.lower() in _SEARCH_TOOLS
+                continue
+            if token.startswith("-"):
+                continue
+            # An apparent filename before the search pattern may itself be
+            # that pattern. Shell fallback therefore requires a prior term.
+            if seen_pattern and "/" in token and token.endswith(".java"):
+                raw_paths.append(token)
+            else:
+                seen_pattern = True
+
+    found: list[str] = []
+    for path in raw_paths:
+        if any(char in path for char in "*?[]{}"):
+            continue
+        normalized = _normalize_java_path(path)
+        if normalized and _is_production_java(normalized) and normalized not in found:
+            found.append(normalized)
+    return tuple(found)
 
 
 def supervise_search_episodes(
