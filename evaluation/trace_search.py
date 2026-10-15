@@ -68,7 +68,8 @@ _FINAL_NEGATIVE = re.compile(
     re.I,
 )
 _RESULT_STATUS = re.compile(
-    r"^(?:no matches?(?: found)?|0 matches?|error\b|fatal\b|permission denied\b|"
+    r"^(?:no (?:matches?|results?)(?: found)?|0 (?:matches?|results?)|"
+    r"error\b|fatal\b|permission denied\b|"
     r"\S+:\s+.*?:\s*(?:permission denied|no such file|error\b))",
     re.I,
 )
@@ -195,7 +196,7 @@ def parse_episode_candidates(episode: SearchEpisode, repo: str) -> tuple[Candida
     for event in episode.result_events:
         for raw_line in (event.tool_output or event.text).splitlines():
             stripped = raw_line.strip()
-            if _RESULT_STATUS.match(stripped):
+            if _non_hit_line(stripped):
                 continue
             match = _JAVA_LOCATION.search(stripped)
             if not match:
@@ -226,7 +227,7 @@ def parse_episode_candidates(episode: SearchEpisode, repo: str) -> tuple[Candida
         line.strip()
         for event in episode.result_events
         for line in (event.tool_output or event.text).splitlines()
-        if line.strip() and not _RESULT_STATUS.match(line.strip())
+        if line.strip() and not _non_hit_line(line.strip())
     ]
     if not lines:
         return ()
@@ -249,6 +250,24 @@ def parse_episode_candidates(episode: SearchEpisode, repo: str) -> tuple[Candida
             int(first.group("line")) if first else None,
             lines[0],
         ),
+    )
+
+
+def _non_hit_line(line: str) -> bool:
+    """Reject status text and structured empty results before input-path fallback."""
+    if _RESULT_STATUS.match(line):
+        return True
+    if not line.startswith(("[", "{")):
+        return False
+    try:
+        value = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    if value == []:
+        return True
+    return isinstance(value, dict) and (
+        bool(value.get("error"))
+        or any(value.get(key) == [] for key in ("results", "matches", "hits"))
     )
 
 
