@@ -205,6 +205,9 @@ def supervise_search_episodes(
     *,
     grounder: FunctionGrounder | None = None,
     strict_functions: bool = False,
+    allowed_event_ids: frozenset[int] | None = None,
+    include_final_answer: bool = True,
+    deduplicate: bool = True,
 ) -> SupervisionBatch:
     """Build gold and weak candidates from deterministic later-use evidence."""
     discovery = find_search_episodes(case.events)
@@ -216,7 +219,14 @@ def supervise_search_episodes(
 
     strict = strict_functions or grounder is not None
     if grounder is not None:
-        _collect_grounded_evidence(case.events, episodes, evidence, grounder)
+        _collect_grounded_evidence(
+            case.events,
+            episodes,
+            evidence,
+            grounder,
+            allowed_event_ids=allowed_event_ids,
+            include_final_answer=include_final_answer,
+        )
     else:
         _collect_legacy_evidence(
             case.events,
@@ -224,8 +234,9 @@ def supervise_search_episodes(
             evidence,
             include_functions=not strict,
             precise_reads=strict,
+            allowed_event_ids=allowed_event_ids,
         )
-        if not strict:
+        if not strict and include_final_answer:
             _add_final_answer_function_evidence(case.events, episodes, evidence)
 
     skipped = list(discovery.skip_reasons)
@@ -260,6 +271,9 @@ def supervise_search_episodes(
         )
         supervised.append(SupervisedEpisode(episode, answer, candidates, tuple(items)))
 
+    if not deduplicate:
+        return SupervisionBatch(tuple(supervised), tuple(skipped), len(discovery.episodes))
+
     deduplicated: dict[tuple[object, ...], SupervisedEpisode] = {}
     for episode in supervised:
         signature = _episode_signature(episode)
@@ -277,9 +291,12 @@ def _collect_legacy_evidence(
     *,
     include_functions: bool,
     precise_reads: bool,
+    allowed_event_ids: frozenset[int] | None = None,
 ) -> None:
     """Collect file evidence with optional legacy function inference."""
     for event in events:
+        if allowed_event_ids is not None and event.index not in allowed_event_ids:
+            continue
         kind = _usage_kind(event, precise_reads=precise_reads)
         if kind is None and (event.role.lower() != "assistant" or bool(_event_calls(event))):
             continue
@@ -315,11 +332,16 @@ def _collect_grounded_evidence(
     episodes: Sequence[SearchEpisode],
     evidence: list[list[UsageEvidence]],
     grounder: FunctionGrounder,
+    *,
+    allowed_event_ids: frozenset[int] | None = None,
+    include_final_answer: bool = True,
 ) -> None:
     """Collect file evidence and confirm only functions read before later use."""
     pending: list[PendingFunction] = []
 
     for event in events:
+        if allowed_event_ids is not None and event.index not in allowed_event_ids:
+            continue
         kind = _usage_kind(event, precise_reads=True)
         if kind is None and (event.role.lower() != "assistant" or bool(_event_calls(event))):
             continue
@@ -387,7 +409,7 @@ def _collect_grounded_evidence(
                     if candidate_function not in pending:
                         pending.append(candidate_function)
 
-    final = _final_answer(events)
+    final = _final_answer(events) if include_final_answer else None
     if final is None or not _FINAL_POSITIVE.search(final[1]):
         return
     final_event, text = final
