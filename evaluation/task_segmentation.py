@@ -1,0 +1,159 @@
+"""Select auditable search-task event groups from an LLM response."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+
+from evaluation.models import SearchTaskSegment, TraceCase, TraceEvent
+from evaluation.trace_search import find_search_episodes
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSegmentation:
+    segments: tuple[SearchTaskSegment, ...]
+    skip_reasons: tuple[str, ...]
+
+
+def build_segmentation_prompt(
+    case: TraceCase, *, prompt_version: str, max_prompt_chars: int
+) -> str:
+    """Show every assistant/tool event while keeping large fields bounded."""
+    events = "\n".join(
+        rendered
+        for event in case.events
+        if event.role.lower() in {"assistant", "tool"}
+        if (rendered := _render_event(event))
+    )
+    prompt = f"""Extract independent code-search tasks from this Java coding-agent trace.
+
+Prompt version: {prompt_version}
+Issue statement:
+{case.issue_statement}
+
+Assistant and tool events in their original order:
+{events or "(none)"}
+
+Return one JSON object only:
+{{"tasks":[{{"event_ids":[...],"summary":"one brief task description"}}]}}
+For each task select its relevant search actions, their tool results, precise reads,
+and later reasoning or use. Event IDs refer to the original trace and may be sparse.
+Group repeated searches serving one semantic goal. Keep different goals separate.
+Do not assign the final finish response. Do not output queries or code answers.
+""".strip()
+    if len(prompt) > max_prompt_chars:
+        raise ValueError("trace_too_large")
+    return prompt
+
+
+def parse_task_segments(case: TraceCase, raw: str | None) -> TaskSegmentation:
+    """Validate model-selected event IDs against actual search/result binding."""
+    payload = _json_object(raw)
+    if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
+        return TaskSegmentation((), ("invalid_model_json",))
+
+    by_id = {event.index: event for event in case.events}
+    discovery = find_search_episodes(case.events)
+    found: list[tuple[int, SearchTaskSegment]] = []
+    reasons: list[str] = []
+    owned_searches: set[int] = set()
+
+    for task in payload["tasks"]:
+        if not isinstance(task, dict):
+            reasons.append("invalid_task")
+            continue
+        ids = task.get("event_ids")
+        summary = task.get("summary")
+        if (
+            not isinstance(ids, list)
+            or not ids
+            or any(type(item) is not int for item in ids)
+            or not isinstance(summary, str)
+            or not summary.strip()
+        ):
+            reasons.append("invalid_task")
+            continue
+        if len(ids) != len(set(ids)):
+            reasons.append("duplicate_event_id")
+            continue
+        if any(index not in by_id for index in ids):
+            reasons.append("unknown_event_id")
+            continue
+        selected = set(ids)
+        if any(by_id[index].role.lower() not in {"assistant", "tool"} for index in ids):
+            reasons.append("invalid_event_role")
+            continue
+        if any(_is_finish(by_id[index]) for index in ids):
+            reasons.append("final_answer_event")
+            continue
+
+        anchors = {episode.anchor_event for episode in discovery.episodes}
+        if not selected & anchors:
+            reasons.append(
+                "ambiguous_tool_result"
+                if "ambiguous_tool_result" in discovery.skip_reasons
+                else "no_search_episode"
+            )
+            continue
+        # A multi-call assistant event can belong to two tasks when each task
+        # selects a distinct, tool-call-ID-bound result.
+        complete = [
+            position
+            for position, episode in enumerate(discovery.episodes)
+            if episode.anchor_event in selected
+            and episode.result_events
+            and {event.index for event in episode.result_events} <= selected
+        ]
+        if not complete:
+            reasons.append("missing_search_result")
+            continue
+        if any(position in owned_searches for position in complete):
+            reasons.append("duplicate_search_owner")
+            continue
+        owned_searches.update(complete)
+        segment = SearchTaskSegment(tuple(sorted(ids)), summary.strip())
+        first_search = min(discovery.episodes[position].anchor_event for position in complete)
+        found.append((first_search, segment))
+
+    found.sort(key=lambda item: (item[0], item[1].event_ids))
+    return TaskSegmentation(tuple(segment for _, segment in found), tuple(reasons))
+
+
+def _render_event(event: TraceEvent) -> str:
+    label = f"[event {event.index} role={event.role}"
+    if event.tool_name:
+        label += f" tool={event.tool_name}"
+    parts = [label + "]"]
+    if event.text.strip():
+        parts.append(f"text: {_clip(event.text)}")
+    if event.tool_input:
+        parts.append(f"input: {_clip(event.tool_input)}")
+    if event.tool_output:
+        parts.append(f"output: {_clip(event.tool_output)}")
+    for call in event.tool_calls:
+        parts.append(f"call: {call.name} id={call.id or '-'} {_clip(call.arguments or '')}")
+    return " ".join(parts)
+
+
+def _clip(value: str) -> str:
+    value = value.strip()
+    return value if len(value) <= 4000 else value[:4000] + "... [truncated]"
+
+
+def _json_object(raw: str | None) -> object:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def _is_finish(event: TraceEvent) -> bool:
+    return event.tool_name == "finish" or any(
+        call.name.strip().lower() == "finish" for call in event.tool_calls
+    )

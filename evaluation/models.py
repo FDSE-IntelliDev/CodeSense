@@ -9,6 +9,7 @@ from typing import Any
 __all__ = [
     "CodeLocation",
     "PreparedQuery",
+    "SearchTaskSegment",
     "ToolCall",
     "TraceCase",
     "TraceEvent",
@@ -101,6 +102,14 @@ class UsageEvidence:
             "event_index": self.event_index,
             "kind": self.kind,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class SearchTaskSegment:
+    """Original trace events selected for one independent search task."""
+
+    event_ids: tuple[int, ...]
+    summary: str
 
 
 @dataclass(frozen=True, slots=True)
