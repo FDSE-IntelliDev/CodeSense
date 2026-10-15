@@ -104,6 +104,18 @@ def test_viewer_page_defines_live_diff_and_safe_dom_contract() -> None:
     assert ".innerHTML" not in page
 
 
+def test_viewer_page_renders_class_gold_diff_and_metrics() -> None:
+    page = viewer_page()
+
+    assert "sequence(answer.classes)" in page
+    assert "gold_classes" in page
+    assert "matched_classes" in page
+    assert "class_recall" in page
+    assert "Class precision" in page
+    assert "Class recall" in page
+    assert "Class F1" in page
+
+
 def test_viewer_page_explains_the_hit_and_diff_color_legend() -> None:
     page = viewer_page()
 

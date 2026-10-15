@@ -490,10 +490,13 @@ def _score(
     metrics["trace_answer"] = {
         "files": trace["gold_files"],
         "functions": trace["gold_functions"],
+        "classes": trace["gold_classes"],
         "matched_files": trace["matched_files"],
         "matched_functions": trace["matched_functions"],
+        "matched_classes": trace["matched_classes"],
         "file_recall": trace["file_recall"],
         "function_recall": trace["function_recall"],
+        "class_recall": trace["class_recall"],
     }
     return metrics, labels
 
@@ -528,11 +531,26 @@ def _location_metrics(
     hit_functions = _unique_pairs((_hit_file(hit), _function_name(_hit_name(hit))) for hit in hits)
     hit_function_set = set(hit_functions)
     matched_functions = [pair for pair in gold_functions if pair in hit_function_set]
+    gold_classes = _unique_pairs(
+        (_path(location.get("file")), name)
+        for location in gold_locations
+        for name in _strings(location.get("classes"))
+    )
+    # Method hits sharing a class name do not prove the class was retrieved.
+    hit_classes = _unique_pairs(
+        (_hit_file(hit), _hit_name(hit)) for hit in hits if _hit_kind(hit) == "class"
+    )
+    hit_class_set = set(hit_classes)
+    matched_classes = [pair for pair in gold_classes if pair in hit_class_set]
+    class_precision = _ratio(len(matched_classes), len(hit_classes)) if gold_classes else None
+    class_recall = _ratio(len(matched_classes), len(gold_classes)) if gold_classes else None
     return {
         "gold_files": gold_files,
         "gold_functions": [_pair_dict(pair) for pair in gold_functions],
         "matched_files": matched_files,
         "matched_functions": [_pair_dict(pair) for pair in matched_functions],
+        "gold_classes": [_class_pair_dict(pair) for pair in gold_classes],
+        "matched_classes": [_class_pair_dict(pair) for pair in matched_classes],
         "observed_file_precision": _ratio(len(matched_files), len(hit_files)),
         "file_recall": _ratio(len(matched_files), len(gold_files)),
         "first_gold_rank": first_gold_rank,
@@ -543,6 +561,9 @@ def _location_metrics(
         "function_recall": (
             _ratio(len(matched_functions), len(gold_functions)) if gold_functions else None
         ),
+        "class_precision": class_precision,
+        "class_recall": class_recall,
+        "class_f1": _f1(class_precision, class_recall),
     }
 
 
@@ -617,8 +638,10 @@ def _trace_coverage(
                 ),
                 "matched_files": metrics["matched_files"],
                 "matched_functions": metrics["matched_functions"],
+                "matched_classes": metrics["matched_classes"],
                 "file_recall": metrics["file_recall"],
                 "function_recall": metrics["function_recall"],
+                "class_recall": metrics["class_recall"],
             }
         coverage.append(
             {
@@ -678,6 +701,9 @@ def _summarize(
             "mrr": _mean(metric.get("mrr") for metric in metrics),
             "function_precision": _mean(metric.get("function_precision") for metric in metrics),
             "function_recall": _mean(metric.get("function_recall") for metric in metrics),
+            "class_precision": _mean(metric.get("class_precision") for metric in metrics),
+            "class_recall": _mean(metric.get("class_recall") for metric in metrics),
+            "class_f1": _mean(metric.get("class_f1") for metric in metrics),
             "query_plus_trace_answer": {
                 "observed_file_precision": _mean(
                     metric.get("observed_file_precision") for metric in augmented
@@ -688,11 +714,15 @@ def _summarize(
                     metric.get("function_precision") for metric in augmented
                 ),
                 "function_recall": _mean(metric.get("function_recall") for metric in augmented),
+                "class_precision": _mean(metric.get("class_precision") for metric in augmented),
+                "class_recall": _mean(metric.get("class_recall") for metric in augmented),
+                "class_f1": _mean(metric.get("class_f1") for metric in augmented),
             },
             "trace_answer_coverage": {
                 "traces": len(trace_metrics),
                 "file_recall": _mean(metric.get("file_recall") for metric in trace_metrics),
                 "function_recall": _mean(metric.get("function_recall") for metric in trace_metrics),
+                "class_recall": _mean(metric.get("class_recall") for metric in trace_metrics),
             },
         }
     return summary
@@ -800,6 +830,12 @@ def _hit_name(hit: object) -> str:
     return str(value or "")
 
 
+def _hit_kind(hit: object) -> str:
+    """Read the symbol kind from runtime hits or saved JSON hits."""
+    value = hit.get("kind") if isinstance(hit, Mapping) else getattr(hit, "kind", "")
+    return str(value or "")
+
+
 def _integers(value: object) -> tuple[int, ...]:
     return tuple(
         item for item in _sequence(value) if isinstance(item, int) and not isinstance(item, bool)
@@ -826,17 +862,18 @@ def _merge_locations(
     *groups: Sequence[Mapping[str, object]],
 ) -> list[dict[str, object]]:
     """Union answer locations by file while preserving first-seen order."""
-    merged: dict[str, list[str]] = {}
+    merged: dict[str, dict[str, list[str]]] = {}
     for group in groups:
         for location in group:
             file = _path(location.get("file"))
             if not file:
                 continue
-            functions = merged.setdefault(file, [])
-            for function in _strings(location.get("functions")):
-                if function not in functions:
-                    functions.append(function)
-    return [{"file": file, "functions": functions} for file, functions in merged.items()]
+            names = merged.setdefault(file, {"functions": [], "classes": []})
+            for key in ("functions", "classes"):
+                for name in _strings(location.get(key)):
+                    if name not in names[key]:
+                        names[key].append(name)
+    return [{"file": file, **names} for file, names in merged.items()]
 
 
 def _scoreable_locations(
@@ -862,7 +899,11 @@ def _scoreable_locations(
         existence = location.get("function_exist")
         if isinstance(existence, Mapping):
             functions = [function for function in functions if existence.get(function) is True]
-        scoreable.append({**dict(location), "functions": functions})
+        classes = list(_strings(location.get("classes")))
+        class_existence = location.get("class_exist")
+        if isinstance(class_existence, Mapping):
+            classes = [name for name in classes if class_existence.get(name) is True]
+        scoreable.append({**dict(location), "functions": functions, "classes": classes})
     return scoreable
 
 
@@ -870,8 +911,18 @@ def _pair_dict(pair: tuple[str, str]) -> dict[str, str]:
     return {"file": pair[0], "function": pair[1]}
 
 
+def _class_pair_dict(pair: tuple[str, str]) -> dict[str, str]:
+    return {"file": pair[0], "class": pair[1]}
+
+
 def _ratio(numerator: int, denominator: int) -> float:
     return numerator / denominator if denominator else 0.0
+
+
+def _f1(precision: float | None, recall: float | None) -> float | None:
+    if precision is None or recall is None:
+        return None
+    return 2 * precision * recall / (precision + recall) if precision + recall else 0.0
 
 
 def _mean(values: Any) -> float | None:

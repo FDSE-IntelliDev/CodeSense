@@ -199,6 +199,9 @@ def viewer_page() -> str:
     function goldPairKey(value) {
       return String(value.file || '') + '\u0000' + functionName(value.function);
     }
+    function classPairKey(value) {
+      return String(value.file || '') + '\u0000' + String(value.class || '');
+    }
     function hitPairKey(value) {
       return String(value.file || '') + '\u0000' + functionName(value.name);
     }
@@ -214,6 +217,7 @@ def viewer_page() -> str:
         const file = String(answer.file || 'unknown file');
         rows.push(element('div', 'row neutral', file));
         sequence(answer.functions).forEach(name => rows.push(element('div', 'row neutral', file + ' :: ' + name)));
+        sequence(answer.classes).forEach(name => rows.push(element('div', 'row neutral', file + ' :: class ' + name)));
       });
       return rows;
     }
@@ -225,6 +229,7 @@ def viewer_page() -> str:
       const rows = [];
       const matchedFiles = new Set(sequence(metrics.matched_files).map(String));
       const matchedFunctions = new Set(sequence(metrics.matched_functions).map(goldPairKey));
+      const matchedClasses = new Set(sequence(metrics.matched_classes).map(classPairKey));
       sequence(metrics.gold_files).forEach(file => {
         const name = String(file);
         rows.push(element('div', 'row ' + (matchedFiles.has(name) ? 'matched' : 'missed'), name));
@@ -233,6 +238,10 @@ def viewer_page() -> str:
         const name = String(item.file || '') + ' :: ' + String(item.function || '');
         rows.push(element('div', 'row ' + (matchedFunctions.has(goldPairKey(item)) ? 'matched' : 'missed'), name));
       });
+      sequence(metrics.gold_classes).forEach(item => {
+        const name = String(item.file || '') + ' :: class ' + String(item.class || '');
+        rows.push(element('div', 'row ' + (matchedClasses.has(classPairKey(item)) ? 'matched' : 'missed'), name));
+      });
       return rows;
     }
 
@@ -240,8 +249,10 @@ def viewer_page() -> str:
       return goldDiff({
         gold_files: metrics.files,
         gold_functions: metrics.functions,
+        gold_classes: metrics.classes,
         matched_files: metrics.matched_files,
         matched_functions: metrics.matched_functions,
+        matched_classes: metrics.matched_classes,
       });
     }
 
@@ -265,7 +276,8 @@ def viewer_page() -> str:
       const grid = element('div', 'metrics');
       [['Observed file precision','observed_file_precision'],['File recall','file_recall'],
        ['MRR','mrr'],['First gold rank','first_gold_rank'],
-       ['Function precision','function_precision'],['Function recall','function_recall']]
+       ['Function precision','function_precision'],['Function recall','function_recall'],
+       ['Class precision','class_precision'],['Class recall','class_recall'],['Class F1','class_f1']]
         .forEach(([label, key]) => {
           const item = element('div', 'metric', label);
           item.append(element('b', '', metric(metrics[key])));
@@ -339,7 +351,8 @@ def viewer_page() -> str:
         section.append(element('div', 'route-meta', 'query + trace answer P/R ' +
           metric(augmented.observed_file_precision) + '/' + metric(augmented.file_recall) +
           ' · trace coverage (' + String(traceCoverage.traces || 0) + ' traces) file/function recall ' +
-          metric(traceCoverage.file_recall) + '/' + metric(traceCoverage.function_recall)));
+          metric(traceCoverage.file_recall) + '/' + metric(traceCoverage.function_recall) +
+          ' · class recall ' + metric(traceCoverage.class_recall)));
       });
       sequence(summary.trace_coverage).forEach(trace => {
         const title = 'Trace ' + String(trace.trajectory_id || '') + ' · ' +
@@ -349,13 +362,16 @@ def viewer_page() -> str:
           const values = mapping(rawValues);
           section.append(element('div', '', route + ': ' + String(values.completed_queries || 0) +
             ' completed · file/function recall ' + metric(values.file_recall) + '/' +
-            metric(values.function_recall)));
+            metric(values.function_recall) + ' · class recall ' + metric(values.class_recall)));
           appendRows(section, goldDiff({
             gold_files: sequence(trace.trace_answer).map(item => item.file),
             gold_functions: sequence(trace.trace_answer).flatMap(item =>
               sequence(item.functions).map(name => ({file:item.file, function:name}))),
+            gold_classes: sequence(trace.trace_answer).flatMap(item =>
+              sequence(item.classes).map(name => ({file:item.file, class:name}))),
             matched_files: values.matched_files,
             matched_functions: values.matched_functions,
+            matched_classes: values.matched_classes,
           }), '没有 trace answer');
         });
       });
