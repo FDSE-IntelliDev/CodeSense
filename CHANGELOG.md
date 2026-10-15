@@ -1,5 +1,13 @@
 # CodeSense Changelog
 
+## 2026-10-15 — Evaluation F1 指标
+
+- query 自身答案和 `query_plus_trace_answer` 同时新增 `file_f1` 与 `function_f1`；前者基于
+  observed file precision/recall，后者在存在函数 gold 时基于 function precision/recall。
+- Precision 与 Recall 同为零时 F1 为 `0.0`；没有函数 gold 时 `function_f1` 保持 `None`。
+  route 汇总采用各有效 query F1 的宏平均，不改变仅统计 Recall 的 trace coverage。
+- 实时和离线 evaluation viewer 同步展示文件级与函数级 F1。
+
 ## 2026-10-09 — Trace benchmark 函数级 AST 接地
 
 - Open-SWE trace 的文件级 gold / candidate 规则保持不变；函数 gold 改为严格要求“搜索返回

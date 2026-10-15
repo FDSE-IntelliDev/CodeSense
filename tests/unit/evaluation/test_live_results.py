@@ -85,11 +85,14 @@ def test_viewer_page_defines_live_diff_and_safe_dom_contract() -> None:
         for metric in (
             "observed_file_precision",
             "file_recall",
+            "file_f1",
             "first_gold_rank",
             "mrr",
+            "function_f1",
             "function_recall",
         )
     )
+    assert "File F1" in page and "Function F1" in page
     assert "matched_files" in page and "matched_functions" in page
     assert "query_plus_trace_answer" in page
     assert "trace_answer_coverage" in page

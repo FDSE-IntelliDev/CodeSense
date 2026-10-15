@@ -264,8 +264,10 @@ def viewer_page() -> str:
     function renderMetrics(parent, metrics) {
       const grid = element('div', 'metrics');
       [['Observed file precision','observed_file_precision'],['File recall','file_recall'],
+       ['File F1','file_f1'],
        ['MRR','mrr'],['First gold rank','first_gold_rank'],
-       ['Function precision','function_precision'],['Function recall','function_recall']]
+       ['Function precision','function_precision'],['Function recall','function_recall'],
+       ['Function F1','function_f1']]
         .forEach(([label, key]) => {
           const item = element('div', 'metric', label);
           item.append(element('b', '', metric(metrics[key])));
@@ -333,11 +335,13 @@ def viewer_page() -> str:
         const augmented = mapping(data.query_plus_trace_answer);
         const traceCoverage = mapping(data.trace_answer_coverage);
         section.append(element('div', '', route + ': ' + String(data.completed || 0) + '/' +
-          String(data.queries || 0) + ' completed · observed file P/R ' +
-          metric(data.observed_file_precision) + '/' + metric(data.file_recall) +
+          String(data.queries || 0) + ' completed · observed file P/R/F1 ' +
+          metric(data.observed_file_precision) + '/' + metric(data.file_recall) + '/' +
+          metric(data.file_f1) +
           ' · MRR ' + metric(data.mrr)));
-        section.append(element('div', 'route-meta', 'query + trace answer P/R ' +
-          metric(augmented.observed_file_precision) + '/' + metric(augmented.file_recall) +
+        section.append(element('div', 'route-meta', 'query + trace answer P/R/F1 ' +
+          metric(augmented.observed_file_precision) + '/' + metric(augmented.file_recall) + '/' +
+          metric(augmented.file_f1) +
           ' · trace coverage (' + String(traceCoverage.traces || 0) + ' traces) file/function recall ' +
           metric(traceCoverage.file_recall) + '/' + metric(traceCoverage.function_recall)));
       });

@@ -261,10 +261,12 @@ def test_score_reports_file_and_function_metrics_without_test_gold() -> None:
         "matched_functions": [{"file": "src/main/java/example/Client.java", "function": "send"}],
         "observed_file_precision": pytest.approx(2 / 3),
         "file_recall": 1.0,
+        "file_f1": pytest.approx(0.8),
         "first_gold_rank": 1,
         "mrr": 1.0,
         "function_precision": 0.25,
         "function_recall": 1.0,
+        "function_f1": pytest.approx(0.4),
     }
     assert score["query_plus_trace_answer"]["file_recall"] == 1.0
     assert score["trace_answer"] == {
@@ -355,9 +357,27 @@ def test_score_reports_observed_precision_rank_and_candidate_labels() -> None:
 
     assert metrics["observed_file_precision"] == pytest.approx(1 / 3)
     assert metrics["file_recall"] == 1.0
+    assert metrics["file_f1"] == pytest.approx(0.5)
+    assert metrics["function_f1"] is None
     assert metrics["first_gold_rank"] == 2
     assert metrics["mrr"] == 0.5
     assert labels == ["candidate_hit", "gold_hit", "unlabeled_hit"]
+
+
+def test_score_reports_zero_file_f1_when_precision_and_recall_are_zero() -> None:
+    module = _load_script()
+
+    metrics, _ = module._score(
+        [SimpleNamespace(file="src/Other.java", name="Other")],
+        answers=[{"file": "src/Gold.java", "functions": []}],
+        candidate_answers=[],
+        include_test_files=False,
+    )
+
+    assert metrics["observed_file_precision"] == 0.0
+    assert metrics["file_recall"] == 0.0
+    assert metrics["file_f1"] == 0.0
+    assert metrics["function_f1"] is None
 
 
 def test_score_keeps_query_metrics_and_adds_trace_answer_bonus_metrics() -> None:
@@ -382,8 +402,12 @@ def test_score_keeps_query_metrics_and_adds_trace_answer_bonus_metrics() -> None
 
     assert metrics["observed_file_precision"] == pytest.approx(1 / 4)
     assert metrics["file_recall"] == 1.0
+    assert metrics["file_f1"] == pytest.approx(0.4)
+    assert metrics["function_f1"] == pytest.approx(0.4)
     assert metrics["query_plus_trace_answer"]["observed_file_precision"] == pytest.approx(2 / 4)
     assert metrics["query_plus_trace_answer"]["file_recall"] == 1.0
+    assert metrics["query_plus_trace_answer"]["file_f1"] == pytest.approx(2 / 3)
+    assert metrics["query_plus_trace_answer"]["function_f1"] == pytest.approx(4 / 7)
     assert metrics["trace_answer"] == {
         "files": ["src/Query.java", "src/Trace.java"],
         "functions": [
@@ -712,6 +736,55 @@ def test_summarize_separates_route_fidelity_from_retrieval_quality() -> None:
     assert summary["codegen"]["route_fidelity"] == 0.5
     # Retrieval quality is averaged over both faithful and degraded results.
     assert summary["codegen"]["file_recall"] == 0.5
+
+
+def test_summarize_reports_macro_f1_for_query_and_augmented_metrics() -> None:
+    module = _load_script()
+    cases = [
+        {
+            "evaluation": {
+                "skipped": False,
+                "routes": {
+                    "lexical": {
+                        "route_fidelity": True,
+                        "metrics": {
+                            "file_f1": 0.4,
+                            "function_f1": None,
+                            "query_plus_trace_answer": {
+                                "file_f1": 0.5,
+                                "function_f1": 0.25,
+                            },
+                        },
+                    }
+                },
+            }
+        },
+        {
+            "evaluation": {
+                "skipped": False,
+                "routes": {
+                    "lexical": {
+                        "route_fidelity": True,
+                        "metrics": {
+                            "file_f1": 0.8,
+                            "function_f1": 0.6,
+                            "query_plus_trace_answer": {
+                                "file_f1": 1.0,
+                                "function_f1": 0.75,
+                            },
+                        },
+                    }
+                },
+            }
+        },
+    ]
+
+    summary = module._summarize(cases, ("lexical",))["lexical"]
+
+    assert summary["file_f1"] == pytest.approx(0.6)
+    assert summary["function_f1"] == pytest.approx(0.6)
+    assert summary["query_plus_trace_answer"]["file_f1"] == pytest.approx(0.75)
+    assert summary["query_plus_trace_answer"]["function_f1"] == pytest.approx(0.5)
 
 
 def test_trace_coverage_omits_traces_without_a_final_answer() -> None:

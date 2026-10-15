@@ -77,7 +77,7 @@ def main() -> int:
         prompt_version=TASK_QUERY_PROMPT_VERSION,
         segmentation_prompt_version=SEGMENT_PROMPT_VERSION,
         max_segmentation_prompt_chars=MAX_SEGMENT_PROMPT_CHARS,
-        mode="task",
+        mode="task",# 改成episode则使用老版每个搜索event抽一个query
         dry_run=DRY_RUN,
     )
     print(json.dumps(summary, ensure_ascii=False))
@@ -191,6 +191,8 @@ def _run_cases(
                 output.write(json.dumps(row, ensure_ascii=False) + "\n")
             skip_reasons.update(reasons)
             processed += 1
+            if processed % 10 == 0:
+                break
             written += len(rows)
             search_episodes += search_count
             eligible_episodes += eligible_count

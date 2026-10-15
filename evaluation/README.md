@@ -59,10 +59,12 @@ conda run -n codesearch python evaluation/query_viewer.py
 
 `scripts/evaluation.py` 对 query JSONL 中每条记录的顶层 `query` 执行一次评测，并按照
 `ROUTES` 分别运行 `lexical`、`planned`、`codegen` 中选定的搜索路径。每条路径保留 Top 20
-结果并计算文件级 Precision/Recall；存在函数 gold 时还会计算函数级 Precision/Recall。
+结果并计算文件级 Precision/Recall/F1；存在函数 gold 时还会计算函数级
+Precision/Recall/F1，没有函数 gold 时函数级三项指标保持 `None`。
 每条 query 同时保留两组分数：根级指标只对 query 自身的 `answer` 评分，
 `query_plus_trace_answer` 则对 `answer ∪ trace_answer` 评分；`trace_answer` 子项单独列出本次
-搜索命中的最终答案。报告还按 trace 合并所有 query 的搜索结果，在顶层 `trace_coverage`
+搜索命中的最终答案。route 汇总中的 F1 是各有效 query F1 的宏平均。报告还按 trace 合并
+所有 query 的搜索结果，在顶层 `trace_coverage`
 记录各 route 对最终答案的覆盖率；该值仅作为下游任务能力的旁证，不替代 query 自身指标。
 如果 requested route 降级为其他 route，该结果会记录为错误，不计入 requested route 指标。
 

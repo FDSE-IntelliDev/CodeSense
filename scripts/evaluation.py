@@ -528,21 +528,27 @@ def _location_metrics(
     hit_functions = _unique_pairs((_hit_file(hit), _function_name(_hit_name(hit))) for hit in hits)
     hit_function_set = set(hit_functions)
     matched_functions = [pair for pair in gold_functions if pair in hit_function_set]
+    file_precision = _ratio(len(matched_files), len(hit_files))
+    file_recall = _ratio(len(matched_files), len(gold_files))
+    function_precision = (
+        _ratio(len(matched_functions), len(hit_functions)) if gold_functions else None
+    )
+    function_recall = (
+        _ratio(len(matched_functions), len(gold_functions)) if gold_functions else None
+    )
     return {
         "gold_files": gold_files,
         "gold_functions": [_pair_dict(pair) for pair in gold_functions],
         "matched_files": matched_files,
         "matched_functions": [_pair_dict(pair) for pair in matched_functions],
-        "observed_file_precision": _ratio(len(matched_files), len(hit_files)),
-        "file_recall": _ratio(len(matched_files), len(gold_files)),
+        "observed_file_precision": file_precision,
+        "file_recall": file_recall,
+        "file_f1": _f1(file_precision, file_recall),
         "first_gold_rank": first_gold_rank,
         "mrr": 1 / first_gold_rank if first_gold_rank is not None else 0.0,
-        "function_precision": (
-            _ratio(len(matched_functions), len(hit_functions)) if gold_functions else None
-        ),
-        "function_recall": (
-            _ratio(len(matched_functions), len(gold_functions)) if gold_functions else None
-        ),
+        "function_precision": function_precision,
+        "function_recall": function_recall,
+        "function_f1": _f1(function_precision, function_recall),
     }
 
 
@@ -675,19 +681,23 @@ def _summarize(
                 metric.get("observed_file_precision") for metric in metrics
             ),
             "file_recall": _mean(metric.get("file_recall") for metric in metrics),
+            "file_f1": _mean(metric.get("file_f1") for metric in metrics),
             "mrr": _mean(metric.get("mrr") for metric in metrics),
             "function_precision": _mean(metric.get("function_precision") for metric in metrics),
             "function_recall": _mean(metric.get("function_recall") for metric in metrics),
+            "function_f1": _mean(metric.get("function_f1") for metric in metrics),
             "query_plus_trace_answer": {
                 "observed_file_precision": _mean(
                     metric.get("observed_file_precision") for metric in augmented
                 ),
                 "file_recall": _mean(metric.get("file_recall") for metric in augmented),
+                "file_f1": _mean(metric.get("file_f1") for metric in augmented),
                 "mrr": _mean(metric.get("mrr") for metric in augmented),
                 "function_precision": _mean(
                     metric.get("function_precision") for metric in augmented
                 ),
                 "function_recall": _mean(metric.get("function_recall") for metric in augmented),
+                "function_f1": _mean(metric.get("function_f1") for metric in augmented),
             },
             "trace_answer_coverage": {
                 "traces": len(trace_metrics),
@@ -872,6 +882,14 @@ def _pair_dict(pair: tuple[str, str]) -> dict[str, str]:
 
 def _ratio(numerator: int, denominator: int) -> float:
     return numerator / denominator if denominator else 0.0
+
+
+def _f1(precision: float | None, recall: float | None) -> float | None:
+    """Return the harmonic mean, preserving an undefined metric as ``None``."""
+    if precision is None or recall is None:
+        return None
+    total = precision + recall
+    return 2 * precision * recall / total if total else 0.0
 
 
 def _mean(values: Any) -> float | None:

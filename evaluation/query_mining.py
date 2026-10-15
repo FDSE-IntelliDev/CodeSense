@@ -160,33 +160,72 @@ def build_task_query_prompt(
         for event in case.events
         if event.index in selected and event.role.lower() in {"assistant", "tool"}
     )
+#     return f"""You create one semantic code-search query for a Java repository.
+#
+# Prompt version: {prompt_version}
+# Issue statement:
+# {case.issue_statement}
+#
+# This search task: {segment.summary}
+# Only events selected for this task (actions, results, and later use):
+# {context or "(none)"}
+#
+# Describe the behavior, responsibility, state change, failure mechanism, or performance
+# effect this task investigates. Exact technical anchors are allowed, but the query must
+# also explain why the code matters. Keep one English sentence under 20 words.
+# Do not repeat an answer file path, function declaration, shell command, patch detail,
+# or test result found later in the events. Do not merely copy the task summary.
+#
+# These examples are fictional and must not be copied:
+# Good: Find where ZephyrQueue delays producers to keep buffered tasks within its memory budget.
+# Good: Find logic that leaves lunar-map tiles stale after an ObservatorySession changes regions.
+# Bad: Find Java files that reference ZephyrQueue.
+# Bad: Locate calls to flushTelemetry.
+#
+# Return one JSON object only:
+# {{"status":"valid","query":"...","reason":"...","anchor_terms":["..."],
+# "semantic_constraints":["..."]}}
+# If this task cannot support a semantic query, return {{"status":"invalid trace"}}.
+# """.strip()
     return f"""You create one semantic code-search query for a Java repository.
 
-Prompt version: {prompt_version}
-Issue statement:
-{case.issue_statement}
+    Prompt version: {prompt_version}
+    Issue statement:
+    {case.issue_statement}
 
-This search task: {segment.summary}
-Only events selected for this task (actions, results, and later use):
-{context or "(none)"}
+    This search task: {segment.summary}
+    Only events selected for this task (actions, results, and later use):
+    {context or "(none)"}
 
-Describe the behavior, responsibility, state change, failure mechanism, or performance
-effect this task investigates. Exact technical anchors are allowed, but the query must
-also explain why the code matters. Keep one English sentence under 20 words.
-Do not repeat an answer file path, function declaration, shell command, patch detail,
-or test result found later in the events. Do not merely copy the task summary.
+    Describe the behavior, responsibility, state change, failure mechanism, or performance effect to
+    investigate. Keep it to one concise English sentence under 20 words.
 
-These examples are fictional and must not be copied:
-Good: Find where ZephyrQueue delays producers to keep buffered tasks within its memory budget.
-Good: Find logic that leaves lunar-map tiles stale after an ObservatorySession changes regions.
-Bad: Find Java files that reference ZephyrQueue.
-Bad: Locate calls to flushTelemetry.
+    Prefer a behavioral description over terms copied from the trace. In particular,
+    avoid class names, method names, file names, unique constants, or other distinctive
+    terms when searching for that term alone would directly locate the answer. Paraphrase
+    the underlying behavior or code relationship instead. Keep ordinary domain concepts
+    when they are needed to make the question clear. Use an exact technical anchor only
+    when it is indispensable to distinguish the task, and still include a meaningful
+    behavioral constraint.
 
-Return one JSON object only:
-{{"status":"valid","query":"...","reason":"...","anchor_terms":["..."],
-"semantic_constraints":["..."]}}
-If this task cannot support a semantic query, return {{"status":"invalid trace"}}.
-""".strip()
+    Do not reveal an answer path, function declaration, shell command, patch detail,
+    or test result discovered later. Do not merely copy the task summary.
+
+    These examples are fictional and must not be copied:
+    Good: Find where producers are delayed as buffered work approaches a memory limit.
+    Good: Find the state transition that can leave cached map tiles stale after a region change.
+    Good: Find how urgent messages bypass batching without causing extra radio wake-ups.
+
+    Bad: Find Java files containing ZephyrQueue.
+    Bad: Locate the LunarTileStore class.
+    Bad: Find calls to flushTelemetry.
+
+    Return one JSON object only:
+    {{"status":"valid","query":"...","reason":"...","anchor_terms":["..."],
+    "semantic_constraints":["..."]}}
+    `anchor_terms` may be empty. If this task cannot support a semantic query,
+    return {{"status":"invalid trace"}}.
+    """.strip()
 
 
 def mine_task_queries(
