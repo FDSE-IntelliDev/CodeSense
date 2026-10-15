@@ -22,7 +22,7 @@ MODEL = "qwen3.7-plus"
 TIMEOUT = 300.0
 PROMPT_VERSION = "trace-search-v3"
 SEGMENT_PROMPT_VERSION = "trace-segment-v2"
-TASK_QUERY_PROMPT_VERSION = "trace-task-query-v1"
+TASK_QUERY_PROMPT_VERSION = "trace-task-query-v2"
 MAX_SEGMENT_PROMPT_CHARS = 200000
 # Keep the repository-local evaluation package importable when this file is
 # launched as ``python scripts/mine_trace_queries.py``. The scripts directory

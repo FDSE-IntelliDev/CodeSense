@@ -16,7 +16,7 @@ from evaluation.task_segmentation import (
     parse_task_segments,
     render_trace_event,
 )
-from evaluation.task_supervision import supervise_search_task
+from evaluation.task_supervision import SupervisedTask, supervise_search_task
 from evaluation.trace_search import (
     SupervisedEpisode,
     extract_trace_answer,
@@ -149,83 +149,80 @@ Do not return a result path, shell command, code fence, answer, or future-trace 
 
 def build_task_query_prompt(
     case: TraceCase,
-    segment: SearchTaskSegment,
+    segments: Sequence[tuple[int, SearchTaskSegment]],
     *,
     prompt_version: str,
 ) -> str:
-    """Ask for one semantic query using only this task's selected events."""
-    selected = set(segment.event_ids)
-    context = "\n".join(
-        render_trace_event(event)
-        for event in case.events
-        if event.index in selected and event.role.lower() in {"assistant", "tool"}
-    )
-    #     return f"""You create one semantic code-search query for a Java repository.
-    #
-    # Prompt version: {prompt_version}
-    # Issue statement:
-    # {case.issue_statement}
-    #
-    # This search task: {segment.summary}
-    # Only events selected for this task (actions, results, and later use):
-    # {context or "(none)"}
-    #
-    # Describe the behavior, responsibility, state change, failure mechanism, or performance
-    # effect this task investigates. Exact technical anchors are allowed, but the query must
-    # also explain why the code matters. Keep one English sentence under 20 words.
-    # Do not repeat an answer file path, function declaration, shell command, patch detail,
-    # or test result found later in the events. Do not merely copy the task summary.
-    #
-    # These examples are fictional and must not be copied:
-    # Good: Find where ZephyrQueue delays producers to keep buffered tasks within its memory budget.
-    # Good: Find logic that leaves lunar-map tiles stale after changing regions.
-    # Bad: Find Java files that reference ZephyrQueue.
-    # Bad: Locate calls to flushTelemetry.
-    #
-    # Return one JSON object only:
-    # {{"status":"valid","query":"...","reason":"...","anchor_terms":["..."],
-    # "semantic_constraints":["..."]}}
-    # If this task cannot support a semantic query, return {{"status":"invalid trace"}}.
-    # """.strip()
-    return f"""You create one semantic code-search query for a Java repository.
+    """Ask for a chronological chain of questions, one per retained task."""
+    by_id = {event.index: event for event in case.events}
+    task_blocks = []
+    for task_index, segment in segments:
+        events = [
+            by_id[index]
+            for index in segment.event_ids
+            if by_id[index].role.lower() in {"assistant", "tool"}
+        ]
+        first_search = next(
+            (event.index for event in events if is_search_event(event)), events[0].index
+        )
+        before = "\n".join(
+            render_trace_event(event) for event in events if event.index < first_search
+        )
+        action = next(event for event in events if event.index == first_search)
+        after = "\n".join(
+            render_trace_event(event) for event in events if event.index > first_search
+        )
+        task_blocks.append(
+            f"task_index {task_index}: {segment.summary}\n"
+            f"first_search_event_index: {first_search}\n"
+            f"Selected context genuinely available before searching:\n{before or '(none)'}\n"
+            f"First search action (retrospective intent clue):\n{render_trace_event(action)}\n"
+            f"Later observations (retrospective evidence):\n{after or '(none)'}"
+        )
+    tasks = "\n\n".join(task_blocks)
+    example_index = segments[0][0]
+    return f"""You are a Java engineer investigating an issue without knowing where the bug is.
 
-    Prompt version: {prompt_version}
-    Issue statement:
-    {case.issue_statement}
+Prompt version: {prompt_version}
+Issue statement:
+{case.issue_statement}
 
-    This search task: {segment.summary}
-    Only events selected for this task (actions, results, and later use):
-    {context or "(none)"}
+Search tasks in chronological order:
+{tasks}
 
-    Describe the behavior, responsibility, state change, failure mechanism, or performance effect to
-    investigate. Keep it to one concise English sentence under 20 words.
+Write one code-search question per task, in the same order. Imagine the moment before searching
+each task: you know the issue and discoveries from earlier tasks only where
+event.index < this task's first_search_event_index. Tasks can overlap in time, so later
+observations displayed under an earlier task may still be future knowledge for this task.
+The first search action and its later observations are retrospective clues for reconstructing
+intent, not known facts or exact terms to copy into that task's query. Each reason should
+explain why this question follows from what was known so far, without claiming the answer
+is already known.
 
-    Prefer a behavioral description over terms copied from the trace. In particular,
-    avoid class names, method names, file names, unique constants, or other distinctive
-    terms when searching for that term alone would directly locate the answer. Paraphrase
-    the underlying behavior or code relationship instead. Keep ordinary domain concepts
-    when they are needed to make the question clear. Use an exact technical anchor only
-    when it is indispensable to distinguish the task, and still include a meaningful
-    behavioral constraint.
+The queries should form a logical investigation from symptoms to possible mechanisms and then
+more specific code relationships. Ask what you still need to find out; do not write a query
+that is merely a summary of code already found. Do not assert the root cause or describe a
+known answer's responsibility. Keep each query one concise English sentence under 20 words.
+Use behavioral or causal constraints, not an exact file, class, method, command, patch detail,
+or test result copied from the current or future search. An exact term is allowed only if it
+was already in the issue or earlier findings and is necessary to distinguish the question.
 
-    Do not reveal an answer path, function declaration, shell command, patch detail,
-    or test result discovered later. Do not merely copy the task summary.
+Fictional example issue: Switching workspaces sometimes leaves old alerts visible.
+Good chain:
+0. Where is the active workspace chosen before alerts are loaded?
+1. What alert state might survive a workspace switch, and when could it be reset?
+2. Which update path refreshes visible alerts after the new workspace's data arrives?
+Bad hindsight: Find the method that clears stale workspace alerts after a switch.
+Bad direct lookup: Find Java files containing WorkspaceAlertCache.
+Do not copy the example's names or wording.
 
-    These examples are fictional and must not be copied:
-    Good: Find where producers are delayed as buffered work approaches a memory limit.
-    Good: Find the state transition that can leave cached map tiles stale after a region change.
-    Good: Find how urgent messages bypass batching without causing extra radio wake-ups.
-
-    Bad: Find Java files containing ZephyrQueue.
-    Bad: Locate the LunarTileStore class.
-    Bad: Find calls to flushTelemetry.
-
-    Return one JSON object only:
-    {{"status":"valid","query":"...","reason":"...","anchor_terms":["..."],
-    "semantic_constraints":["..."]}}
-    `anchor_terms` may be empty. If this task cannot support a semantic query,
-    return {{"status":"invalid trace"}}.
-    """.strip()
+Return one JSON object only, with exactly {len(segments)} queries in task_index order:
+{{"queries":[{{"task_index":{example_index},"status":"valid","query":"...","reason":"...",
+"anchor_terms":[],"semantic_constraints":["..."]}}]}}
+Use each task_index shown above, not a new numbering. For a task that cannot support a
+search question, include {{"task_index":{example_index},"status":"invalid trace"}} in its position.
+`anchor_terms` may be empty; `semantic_constraints` names the behavior or uncertainty.
+""".strip()
 
 
 def mine_task_queries(
@@ -238,7 +235,7 @@ def mine_task_queries(
     grounder: FunctionGrounder | None = None,
     strict_functions: bool = True,
 ) -> MiningBatch:
-    """Run one segmentation call, then one query call per answer-bearing task."""
+    """Filter symbol-bearing tasks, then generate their query chain in one call."""
     search_count = len(find_search_episodes(case.events).episodes)
     try:
         segmentation_prompt = build_segmentation_prompt(
@@ -253,9 +250,8 @@ def mine_task_queries(
     segmentation = parse_task_segments(case, raw_segmentation)
     trace_answer = extract_trace_answer(case)
     by_id = {event.index: event for event in case.events}
-    queries: list[PreparedQuery] = []
     skipped = list(segmentation.skip_reasons)
-    eligible = 0
+    eligible_tasks: list[tuple[int, SearchTaskSegment, SupervisedTask]] = []
     model = getattr(generator, "model", None)
 
     for task_index, segment in enumerate(segmentation.segments):
@@ -265,9 +261,31 @@ def mine_task_queries(
         if supervised is None:
             skipped.append("no_task_gold")
             continue
-        eligible += 1
-        prompt = build_task_query_prompt(case, segment, prompt_version=query_prompt_version)
-        generated, error = _parse_result(generator.generate(prompt))
+        if not any(location.functions or location.classes for location in supervised.answer):
+            skipped.append("no_symbol_gold")
+            continue
+        eligible_tasks.append((task_index, segment, supervised))
+
+    eligible = len(eligible_tasks)
+    if not eligible_tasks:
+        return MiningBatch((), tuple(skipped), search_count, 0)
+    prompt = build_task_query_prompt(
+        case,
+        tuple((index, segment) for index, segment, _ in eligible_tasks),
+        prompt_version=query_prompt_version,
+    )
+    generated_batch, batch_error = _parse_task_batch(
+        generator.generate(prompt), tuple(index for index, _, _ in eligible_tasks)
+    )
+    if generated_batch is None:
+        return MiningBatch(
+            (), (*skipped, batch_error or "invalid_model_json"), search_count, eligible
+        )
+
+    queries: list[PreparedQuery] = []
+    for (task_index, segment, supervised), (generated, error) in zip(
+        eligible_tasks, generated_batch, strict=True
+    ):
         if generated is None:
             skipped.append(error or "invalid_model_json")
             continue
@@ -439,7 +457,30 @@ def _clip(text: str, limit: int = 4000) -> str:
 def _parse_result(raw: str | None) -> tuple[GeneratedQuery | None, str | None]:
     if not isinstance(raw, str):
         return None, "generator_failed"
+    return _parse_query_payload(_json_payload(raw))
+
+
+def _parse_task_batch(
+    raw: str | None, expected_indices: tuple[int, ...]
+) -> tuple[tuple[tuple[GeneratedQuery | None, str | None], ...] | None, str | None]:
+    """Reject incomplete or misordered batches before pairing queries with gold."""
+    if not isinstance(raw, str):
+        return None, "generator_failed"
     payload = _json_payload(raw)
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("queries"), list):
+        return None, "invalid_model_json"
+    rows = payload["queries"]
+    if len(rows) != len(expected_indices) or any(
+        not isinstance(row, Mapping)
+        or type(row.get("task_index")) is not int
+        or row["task_index"] != expected_index
+        for row, expected_index in zip(rows, expected_indices, strict=True)
+    ):
+        return None, "invalid_model_json"
+    return tuple(_parse_query_payload(row) for row in rows), None
+
+
+def _parse_query_payload(payload: object) -> tuple[GeneratedQuery | None, str | None]:
     if not isinstance(payload, Mapping):
         return None, "invalid_model_json"
     status = str(payload.get("status") or "").strip().lower().replace("_", " ")

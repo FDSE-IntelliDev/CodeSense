@@ -16,6 +16,7 @@ from evaluation.query_mining import (
     mine_queries,
     mine_task_queries,
 )
+from evaluation.task_supervision import SupervisedTask
 from evaluation.trace_search import supervise_search_episodes
 
 
@@ -202,7 +203,40 @@ def _task_response() -> str:
     )
 
 
-def test_mine_task_queries_calls_segmenter_once_then_query_model_per_valid_task() -> None:
+def _batch_response(*items: tuple[int, str | None]) -> str:
+    return json.dumps(
+        {
+            "queries": [
+                {"task_index": index, **json.loads(_valid_response(query))}
+                if query is not None
+                else {"task_index": index, "status": "invalid trace"}
+                for index, query in items
+            ]
+        }
+    )
+
+
+def _symbol_supervision(
+    monkeypatch: pytest.MonkeyPatch, *, pool_file_only: bool = False, all_file_only: bool = False
+) -> None:
+    def supervise(case: TraceCase, segment: SearchTaskSegment, **kwargs: object) -> SupervisedTask:
+        if "pool" in segment.summary.lower():
+            symbols = () if pool_file_only or all_file_only else ("select",)
+            answer = CodeLocation("src/main/java/Pool.java", symbols)
+        elif "buffer" in segment.summary.lower():
+            classes = () if all_file_only else ("Buffer",)
+            answer = CodeLocation("src/main/java/Buffer.java", (), classes)
+        else:
+            answer = CodeLocation("src/main/java/Unused.java", ())
+        return SupervisedTask((answer,), (), (), (), ())
+
+    monkeypatch.setattr(query_mining, "supervise_search_task", supervise)
+
+
+def test_mine_task_queries_filters_file_only_tasks_before_one_batch_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _symbol_supervision(monkeypatch)
     case = _case(two_searches=True)
     case = replace(
         case,
@@ -216,8 +250,10 @@ def test_mine_task_queries_calls_segmenter_once_then_query_model_per_valid_task(
     segmentation["tasks"].append({"event_ids": [10, 11], "summary": "Unused search"})
     generator = _Generator(
         json.dumps(segmentation),
-        _valid_response("Find where pool policy changes reusable connection selection."),
-        _valid_response("Find where buffer policy changes write pressure."),
+        _batch_response(
+            (0, "Where could pool ordering alter which connection handles a request?"),
+            (1, "What buffering path might amplify write pressure after that choice?"),
+        ),
     )
 
     batch = mine_task_queries(
@@ -233,32 +269,50 @@ def test_mine_task_queries_calls_segmenter_once_then_query_model_per_valid_task(
         "src/main/java/Pool.java",
         "src/main/java/Buffer.java",
     ]
-    assert len(generator.prompts) == 3
+    assert len(generator.prompts) == 2
+    assert "Inspect pool behavior" in generator.prompts[1]
+    assert "Inspect buffer behavior" in generator.prompts[1]
+    assert "Unused search" not in generator.prompts[1]
     assert batch.eligible_episode_count == 2
-    assert "no_task_gold" in batch.skip_reasons
+    assert "no_symbol_gold" in batch.skip_reasons
 
 
-def test_task_prompt_contains_only_issue_and_selected_events() -> None:
+def test_task_prompt_exposes_all_retained_segments_as_retrospective_evidence() -> None:
     case = _case(two_searches=True)
     prompt = build_task_query_prompt(
         case,
-        SearchTaskSegment((1, 2, 3, 4, 5), "Inspect pool behavior"),
+        (
+            (0, SearchTaskSegment((1, 2, 3, 4, 5), "Inspect pool behavior")),
+            (1, SearchTaskSegment((6, 7, 8, 9), "Inspect buffer behavior")),
+        ),
         prompt_version="task-query-v1",
     )
 
     assert case.issue_statement in prompt
     assert "isPoolLifo" in prompt
     assert "src/main/java/Pool.java" in prompt
-    assert "watermark" not in prompt
-    assert "src/main/java/Buffer.java" not in prompt
+    assert "watermark" in prompt
+    assert "src/main/java/Buffer.java" in prompt
     assert "SECRET_PATCH" not in prompt
+    assert "task_index 0" in prompt and "task_index 1" in prompt
+    assert "before searching" in prompt
+    assert "retrospective evidence" in prompt
+    assert "earlier tasks" in prompt
+    assert "summary of code already found" in prompt
+    assert "first_search_event_index: 2" in prompt
+    assert "first_search_event_index: 7" in prompt
+    assert "First search action (retrospective intent clue)" in prompt
+    assert "event.index < this task's first_search_event_index" in prompt
 
 
-def test_task_record_has_segment_fields_and_stable_id() -> None:
+def test_task_record_has_segment_fields_and_stable_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    _symbol_supervision(monkeypatch)
     generator = _Generator(
         _task_response(),
-        _valid_response("Find where pool policy changes reusable connection selection."),
-        _valid_response("Find where buffer policy changes write pressure."),
+        _batch_response(
+            (0, "Where could pool ordering alter which connection handles a request?"),
+            (1, "What buffering path might amplify write pressure after that choice?"),
+        ),
     )
 
     records = mine_task_queries(
@@ -277,11 +331,14 @@ def test_task_record_has_segment_fields_and_stable_id() -> None:
     assert records[1].query_id == "trace-1:task:1"
 
 
-def test_invalid_query_does_not_drop_other_tasks() -> None:
+def test_invalid_query_does_not_drop_other_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
+    _symbol_supervision(monkeypatch)
     generator = _Generator(
         _task_response(),
-        '{"status":"invalid trace"}',
-        _valid_response("Find where buffer policy changes write pressure."),
+        _batch_response(
+            (0, None),
+            (1, "What buffering path might amplify write pressure after that choice?"),
+        ),
     )
 
     batch = mine_task_queries(
@@ -294,6 +351,70 @@ def test_invalid_query_does_not_drop_other_tasks() -> None:
 
     assert [query.query_id for query in batch.queries] == ["trace-1:task:1"]
     assert "non_semantic_query" in batch.skip_reasons
+
+
+def test_file_only_segment_is_skipped_without_renumbering_later_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _symbol_supervision(monkeypatch, pool_file_only=True)
+    generator = _Generator(
+        _task_response(),
+        _batch_response(
+            (1, "What buffering path might amplify write pressure after account changes?")
+        ),
+    )
+
+    batch = mine_task_queries(
+        _case(two_searches=True),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+    )
+
+    assert [query.query_id for query in batch.queries] == ["trace-1:task:1"]
+    assert batch.eligible_episode_count == 1
+    assert "no_symbol_gold" in batch.skip_reasons
+    assert "task_index 0" not in generator.prompts[1]
+    assert '"task_index":1' in generator.prompts[1]
+    assert '"task_index":0' not in generator.prompts[1]
+
+
+def test_no_symbol_gold_avoids_second_model_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    _symbol_supervision(monkeypatch, all_file_only=True)
+    generator = _Generator(_task_response())
+
+    batch = mine_task_queries(
+        _case(two_searches=True),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+    )
+
+    assert batch.queries == ()
+    assert batch.eligible_episode_count == 0
+    assert batch.skip_reasons == ("no_symbol_gold", "no_symbol_gold")
+    assert len(generator.prompts) == 1
+
+
+def test_missing_batch_item_does_not_misalign_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    _symbol_supervision(monkeypatch)
+    generator = _Generator(
+        _task_response(),
+        _batch_response((1, "What buffering path might amplify write pressure?")),
+    )
+
+    batch = mine_task_queries(
+        _case(two_searches=True),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+    )
+
+    assert batch.queries == ()
+    assert "invalid_model_json" in batch.skip_reasons
 
 
 def test_mine_queries_disambiguates_multiple_search_calls_from_one_event() -> None:
