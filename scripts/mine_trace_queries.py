@@ -151,7 +151,8 @@ def _run_cases(
     skip_reasons: Counter[str] = Counter()
     with output_path.open("w", encoding="utf-8") as output:
         for case in cases:
-            if limit and processed >= limit:
+            print(written)
+            if limit and written >= limit:
                 break
             if dry_run:
                 if mode == "task":

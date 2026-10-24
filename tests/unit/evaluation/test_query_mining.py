@@ -297,12 +297,12 @@ def test_task_prompt_exposes_all_retained_segments_as_retrospective_evidence() -
     assert "task_index 0" in prompt and "task_index 1" in prompt
     assert "before searching" in prompt
     assert "retrospective evidence" in prompt
-    assert "earlier tasks" in prompt
-    assert "summary of code already found" in prompt
+    assert "progressive investigation" in prompt
+    assert "not independent summaries of found code" in prompt
     assert "first_search_event_index: 2" in prompt
     assert "first_search_event_index: 7" in prompt
     assert "First search action (retrospective intent clue)" in prompt
-    assert "event.index < this task's first_search_event_index" in prompt
+    assert "index is earlier than its" in prompt
 
 
 def test_task_record_has_segment_fields_and_stable_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -376,8 +376,8 @@ def test_file_only_segment_is_skipped_without_renumbering_later_task(
     assert batch.eligible_episode_count == 1
     assert "no_symbol_gold" in batch.skip_reasons
     assert "task_index 0" not in generator.prompts[1]
-    assert '"task_index":1' in generator.prompts[1]
-    assert '"task_index":0' not in generator.prompts[1]
+    assert "task_index 1" in generator.prompts[1]
+    assert "Use the original task_index values" in generator.prompts[1]
 
 
 def test_no_symbol_gold_avoids_second_model_call(monkeypatch: pytest.MonkeyPatch) -> None:

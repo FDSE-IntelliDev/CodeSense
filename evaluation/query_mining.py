@@ -180,8 +180,8 @@ def build_task_query_prompt(
             f"Later observations (retrospective evidence):\n{after or '(none)'}"
         )
     tasks = "\n\n".join(task_blocks)
-    example_index = segments[0][0]
-    return f"""You are a Java engineer investigating an issue without knowing where the bug is.
+    return f"""You are a software engineer investigating an issue in a Java repository.
+You do not yet know which code is responsible.
 
 Prompt version: {prompt_version}
 Issue statement:
@@ -190,38 +190,50 @@ Issue statement:
 Search tasks in chronological order:
 {tasks}
 
-Write one code-search question per task, in the same order. Imagine the moment before searching
-each task: you know the issue and discoveries from earlier tasks only where
-event.index < this task's first_search_event_index. Tasks can overlap in time, so later
-observations displayed under an earlier task may still be future knowledge for this task.
-The first search action and its later observations are retrospective clues for reconstructing
-intent, not known facts or exact terms to copy into that task's query. Each reason should
-explain why this question follows from what was known so far, without claiming the answer
-is already known.
+Instructions:
+1. Write one English code-search query for each task, in task_index order. The queries
+   should form a progressive investigation, not independent summaries of found code.
 
-The queries should form a logical investigation from symptoms to possible mechanisms and then
-more specific code relationships. Ask what you still need to find out; do not write a query
-that is merely a summary of code already found. Do not assert the root cause or describe a
-known answer's responsibility. Keep each query one concise English sentence under 20 words.
-Use behavioral or causal constraints, not an exact file, class, method, command, patch detail,
-or test result copied from the current or future search. An exact term is allowed only if it
-was already in the issue or earlier findings and is necessary to distinguish the question.
+2. For a task, use only the issue and events whose index is earlier than its
+   first_search_event_index as known facts. The first search action and all later
+   observations are retrospective clues about the task's intent, not knowledge the
+   engineer had when asking the query. This also applies when tasks overlap in time.
 
-Fictional example issue: Switching workspaces sometimes leaves old alerts visible.
-Good chain:
-0. Where is the active workspace chosen before alerts are loaded?
-1. What alert state might survive a workspace switch, and when could it be reset?
-2. Which update path refreshes visible alerts after the new workspace's data arrives?
-Bad hindsight: Find the method that clears stale workspace alerts after a switch.
-Bad direct lookup: Find Java files containing WorkspaceAlertCache.
-Do not copy the example's names or wording.
+3. Ask an unresolved question about behavior, state, responsibility, or a causal code
+   relationship. Describe what the engineer needs to discover, not the location or
+   signature of a symbol already visible in the trace.
 
-Return one JSON object only, with exactly {len(segments)} queries in task_index order:
-{{"queries":[{{"task_index":{example_index},"status":"valid","query":"...","reason":"...",
-"anchor_terms":[],"semantic_constraints":["..."]}}]}}
-Use each task_index shown above, not a new numbering. For a task that cannot support a
-search question, include {{"task_index":{example_index},"status":"invalid trace"}} in its position.
-`anchor_terms` may be empty; `semantic_constraints` names the behavior or uncertainty.
+4. Do not put file names, class names, method names, variable names, or other exact
+   code identifiers in the query or anchor_terms, even if they appear in the issue
+   or earlier events. Use ordinary domain concepts instead. A single exact-identifier
+   text search must not be sufficient to answer the query.
+
+5. Keep each query to one concise English sentence under 20 words. Do not reveal a
+   later finding, assert the root cause, prescribe a patch, mention a test result,
+   or copy a shell command. The reason should briefly state the known motivation
+   and the uncertainty that remains.
+
+6. If a task only supports looking up a known symbol or its signature, and cannot
+   support a meaningful behavioral search question, mark that task invalid.
+
+Fictional example issue: After a drone reconnects, some queued commands are delivered twice.
+Good investigation chain:
+- Find the code that retains undelivered commands when the connection drops.
+- How does reconnect determine which retained commands should be sent again?
+- Find where acknowledgements update pending-command state to prevent duplicate delivery.
+
+Bad direct lookup: Find AeroRelay.replayPending in AeroRelay.java.
+Bad hindsight: Find the function that fixes duplicate delivery by clearing the retry queue.
+The examples are fictional; do not copy their names or wording.
+
+Return one JSON object with exactly {len(segments)} items in the listed task_index order.
+Each valid item has this shape:
+{{"task_index": <index>, "status": "valid", "query": "...", "reason": "...",
+ "anchor_terms": ["domain concepts only"], "semantic_constraints": ["behavior or uncertainty"]}}
+
+{{"task_index": <index>, "status": "invalid trace"}}
+
+Wrap all items in {{"queries": [...]}}. Use the original task_index values; do not renumber.
 """.strip()
 
 
