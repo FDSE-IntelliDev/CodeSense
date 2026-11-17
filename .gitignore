@@ -48,3 +48,15 @@ config.yml
 
 .qoder
 .worktrees/
+
+# Native CodeGraph metadata/output and legacy source cache.
+/evaluation/codegraph/projects/
+/evaluation/codegraph/.metadata/
+/evaluation/codegraph/outputs/
+
+# Independent Claude source snapshots and ephemeral evaluation evidence.
+/evaluation/claude/projects/
+/evaluation/claude/.metadata/
+/evaluation/claude/.staging/
+/evaluation/claude/.runtime/
+/evaluation/claude/outputs/

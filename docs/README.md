@@ -10,6 +10,9 @@
 | [research-pipeline.md](research-pipeline.md) | SemQL 2.0 的研发研究计划，讲动机和路线 |
 | [semql-report.md](semql-report.md) | SemQL 2.0 的完整方案报告 |
 | [search-strategy-codegraph.md](search-strategy-codegraph.md) | CodeGraph 的多级降级 + 多信号重排序策略 |
+| [../evaluation/codegraph/README.md](../evaluation/codegraph/README.md) | CodeGraph search baseline 运行参数、隔离目录与结果查看 |
+| [superpowers/specs/2026-11-01-codegraph-search-baseline-design.md](superpowers/specs/2026-11-01-codegraph-search-baseline-design.md) | CodeGraph 原生 CLI、独立索引、命令计时与共享评分契约 |
+| [superpowers/plans/2026-11-01-codegraph-search-baseline.md](superpowers/plans/2026-11-01-codegraph-search-baseline.md) | CodeGraph baseline 的五项实现任务及验收记录 |
 | [schemas/](schemas/) | 某个产物文件的数据结构，以及改它要同步动哪些函数 |
 | [decisions/](decisions/) | 想知道「为什么当初这么设计」时翻 |
 | [html/](html/) | 生成的可视化报告（聚类流程、系统总览、模型训练等） |
@@ -22,6 +25,7 @@
 | 项目是什么、怎么跑起来 | 根目录 `README.md` |
 | 架构规则和理由 | 根目录 `ARCHITECTURE.md` |
 | **还没实现的**设计方案 | `docs/design/`，标明状态 |
+| 已确认功能的设计规范与实施计划 | `docs/superpowers/specs/` 与 `docs/superpowers/plans/`，区分设计和实现状态 |
 | 操作手册、专题说明 | `docs/` |
 | 某个产物的数据结构 | `docs/schemas/` |
 | 某次设计决策的来龙去脉 | `docs/decisions/` |

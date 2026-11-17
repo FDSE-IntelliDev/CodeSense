@@ -169,13 +169,28 @@ import 都失败，于是不需要配置的纯逻辑也跟着没法测。
 
 | 目录 | 内容 |
 |---|---|
-| `evaluation/` | benchmark 查询集与 gold |
+| `evaluation/` | benchmark、gold 与评测脚手架；外部 baseline 适配也放在这里 |
 | `experiments/` | 每个实验一个目录：配置 + 记录 |
 | `scripts/` | 入口脚本，**只做参数解析和调用** |
 | `data/` | 查询集、标注、prompt（大文件不进版本库） |
 | `legacy/` | 重写前的实现，只读归档，不参与构建 / lint / 测试 |
 
 `pyproject.toml` 里 `include = ["codesense*"]`——其余都不打包。
+
+CodeGraph search baseline 的入口说明在 `evaluation/codegraph/README.md`，调试脚本为
+`scripts/evaluate_codegraph.py`。
+Claude Code baseline 则独立位于 `evaluation/claude/`，入口 `scripts/evaluate_claude.py`
+使用顶部手动参数，经 main() 注入构造函数。它使用独立 `evaluation/claude/projects/` tracked 源码快照，
+不会读取或写入 CodeSense/CodeGraph 索引；原始输出、manifest 和临时配置均在快照之外。
+每条 query 新进程、禁用自动记忆并限制文件工具到当前快照，公共评分与报告仍在 evaluation 层。
+其 Python 适配和运行产物属于 evaluation，与 CodeSense 共用 evaluation/projects/ 中
+按 repo/commit 缓存的 checkout；CodeGraph 索引在项目 .codegraph/，CodeSense 索引在
+projects/.indexes/，两者独立。CodeGraph 准备记录和输出保留在 evaluation/codegraph/。公共 retrieval_metrics/retrieval_report 由 evaluation 内两套 runner 共享，不能让 codesense
+反向依赖外部 baseline。完整约束见
+[spec](docs/superpowers/specs/2026-11-01-codegraph-search-baseline-design.md)。
+用户明确要求 CodeGraph 和 Claude 调试入口参考 scripts/evaluation.py 使用顶部手动参数；这是这些
+评测入口的局部例外。main() 仍将参数注入构造函数，evaluation 业务模块不读取脚本全局值，
+核心 CLI 的参数规则保持原样。
 
 ---
 

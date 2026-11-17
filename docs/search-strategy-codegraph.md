@@ -1,5 +1,9 @@
 # CodeGraph 搜索策略设计
 
+> 本文用于理解 CodeGraph 的检索策略，不是 baseline 的执行规范。
+> 新增评测以 [2026-11-01 spec](superpowers/specs/2026-11-01-codegraph-search-baseline-design.md)
+> 为准：固定发布 CLI、只执行 query、独立索引、命令返回后停止计时。接入已实现，运行说明见 evaluation/codegraph/README.md。
+
 ## 概述
 
 CodeGraph 实现了一套**多级降级 + 多信号重排序**的符号搜索系统，基于 SQLite FTS5 全文搜索引擎，兼顾速度与召回率。

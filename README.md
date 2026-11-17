@@ -77,6 +77,21 @@ Viterbi 格子、查询漏斗、证据链，每个数字都是 netty 上实测�
 
 ---
 
+## CodeGraph baseline
+
+通过 Python 直接调用固定发布版本的 `codegraph query --json`，实验标识为 `codegraph-search`，
+不通过 Agent/MCP，首期不评测 explore。与 CodeSense 共用 `evaluation/projects/` 中的
+repo/commit 源码缓存；CodeGraph 索引独立放在项目的 `.codegraph/`，准备记录和报告
+分别放在 `evaluation/codegraph/.metadata/` 与 `outputs/`。
+搜索只计 CLI 启动到退出并完整接收输出的耗时，解析、评分与 viewer 不计入。
+
+入口说明见 [evaluation/codegraph/README.md](evaluation/codegraph/README.md)，
+完整约束见 [spec](docs/superpowers/specs/2026-11-01-codegraph-search-baseline-design.md)，
+实施步骤见 [plan](docs/superpowers/plans/2026-11-01-codegraph-search-baseline.md)。
+修改 `scripts/evaluate_codegraph.py` 顶部参数后直接运行；已验证 CodeGraph 1.6.2 小样本与索引复用。
+
+---
+
 ## 分层
 
 ```

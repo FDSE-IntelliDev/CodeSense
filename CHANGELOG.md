@@ -1,5 +1,68 @@
 # CodeSense Changelog
 
+## 2026-11-16 — Claude 每 query agent trace
+
+- 增加顶部 `SAVE_AGENT_TRACE` 开关，默认保存每 query 独立 UUID 的原生 session JSONL 到 raw，报告关联 query、session ID、归档路径与捕获状态。
+- 搜索成功、协议失败、超时和取消均在临时目录清理前保留已写出的 session；明确区分文件不可用与关闭归档，不复制整个 Claude 配置或认证文件。
+- 自动记忆仍关闭，每 query 使用新配置且不恢复历史会话；原始 JSON 输出、累计 usage 和搜索计时边界保持。真实 CLI 本地 stub 验证工具调用/结果、session ID 及跨 query 隔离。
+
+## 2026-11-16 — Viewer 包结构整理
+
+- 将报告适配、对比、目录、页面、runtime、HTTP 与实时 SSE 集中至 `evaluation/viewer/`，公共接口从 `evaluation.viewer` 导出；综合评估仅保留 `evaluation/evaluation_viewer.py` 入口。
+- 移除被统一入口覆盖的旧对比启动包装、废弃的 INPUT/REPORTS 配置与根目录分散模块，同步评估脚本导入、测试与文档。按用户要求，JSONL 审阅仍独立保留为 `evaluation/query_viewer.py`，启动命令不变。
+
+## 2026-11-16 — 综合评估 Viewer
+
+- 离线入口统一为 `evaluation/evaluation_viewer.py`（默认 8767），自动发现 Claude、CodeGraph 与 `outputs` 下的评估 JSON；页面可搜索选取单份报告或切换多报告对比，手动刷新目录，无需重启或自动打开浏览器。
+- 复用单双报告渲染、query_id 对齐与不可比保护，保留摘要、trace coverage、gold diff、script、primary；共享 runtime 表直接展示已记录的模型、tokens、耗时及 CLI 费用估计，缺失不补零，总量和价格不推算。
+- 只按发现的 ID 读取稳定普通文件，拒绝路径/符号链接访问；旧请求不覆盖新选择，加载或渲染失败保留上次成功视图。旧启动命令、预载 API 及实时评估接口保持兼容，不改搜索、评分或报告产物。
+
+## 2026-11-16 — Claude 评测入口手动参数
+
+- `scripts/evaluate_claude.py` 参考其他 evaluate 入口，改为顶部集中手动设置输入、网关、预算和输出参数，直接运行或在 IDE 调试；移除 argparse，main() 继续向业务对象注入参数。
+- 密钥继续只读 `CODESENSE_API_KEY`；同步运行说明与参数传递、非法配置测试。
+
+## 2026-11-11 — Claude Code search baseline
+
+- 新增独立 `evaluation/claude` 与 `scripts/evaluate_claude.py`，以 Claude Code 非交互模式调用 `qwen3.7-plus`，返回最多 20 个代码元素，复用公共检索评分及报告 viewer。
+- 按 repo＋commit 下载并校验专属只读源码快照，缺失才下载；每 query 使用独立临时配置和会话，关闭自动记忆与会话持久化，按指定黑名单禁用联网搜索、命令执行、子 agent、MCP 和写入工具，并限制文件工具访问当前快照。
+- JSON 保存 CLI 累计 usage/cache、模型信息、CLI 与搜索耗时、预算错误及取消状态；raw 分代留存、报告原子发布，缺失用量不补零。密钥仅由环境注入。
+- 58 项功能单测和 2 项真实 CLI 本地协议测试通过；真实百炼 Anthropic 网关两 query 成功，验证只读快照复用与结构化结果。完整 benchmark 尚未运行；全仓检查保留原有 CodeGraph 极短超时测试失败记录。
+
+## 2026-11-09 — 离线多报告对比 Viewer
+
+- 新增 evaluation/evaluation_compare_viewer.py，通过顶部REPORTS和PORT手动配置多个报告，按query_id并集对齐每个报告的各route，在同一query下对比已有指标、加分组、多K指标、耗时与返回数量。
+- 折叠展示gold diff、搜索命中、primary、补齐来源和脚本；缺失/失败/跳过与零命中分别显示，缺字段不补零，不重算分数或执行搜索。
+- 仓库、版本、query、gold与预算条件不一致时提示并禁用优劣高亮；不同计时范围不高亮快慢。兼容接口仅新增metadata保留与可信静态page注入，原viewer默认行为不变。
+
+## 2026-11-09 — 固定候选预算、Lexical 补齐与多 K 评估
+
+- 所有搜索入口默认上限统一为20；codegen生成/修复prompt和运行期候选池固定Top20，公共limit负责截取，codegen请求超过20时明确报错。
+- 成功codegen不足K时保留原结果，用一次lexical检索遵守相同target去重追加；不混排来源分数，候选耗尽或补齐失败时返回现有结果。judge开启时仅判断新增批次一次，过滤后不循环补齐。
+- 保留补齐前primary结果、来源和诊断；两套evaluator共用多K前缀Recall/MRR及返回数量统计，分别汇总原始与最终指标，不改变gold、旧指标或trace coverage口径。
+- 实时与离线viewer展示预算使用、lexical来源、多K简表和折叠primary结果，兼容旧报告；未运行真实付费benchmark，不宣称召回提升。
+
+## 2026-11-02 — CodeGraph 共用项目源码缓存
+
+- CodeGraph 默认复用 evaluation/projects/ 中按 repo/完整 commit 缓存的源码，缺失时通过现有 repo_cache clone；已有目录不切换 HEAD，继续拒绝源码变更或版本失配。
+- 用户确认允许原生索引独立存于共享项目 .codegraph/；CodeSense .indexes 不改写。准备记录移至 evaluation/codegraph/.metadata/，输出和搜索计时边界保持原样。
+- 保留旧 CodeGraph 源码缓存，不自动迁移或删除；同步文档并补充共享源码、缺失 clone、HEAD 校验和索引独立性测试。
+
+## 2026-11-01 — CodeGraph search baseline
+
+- 新增原生 CLI adapter、独立索引管理与批量 runner，实验标识为 `codegraph-search`；只调用 query，不接 Agent/MCP 或 explore。
+- 新增 `scripts/evaluate_codegraph.py`，按用户要求集中编辑顶部参数，由 main() 注入构造函数，便于 IDE 调试。
+- 目标 checkout、init 索引和报告/raw 分别隔离在 `evaluation/codegraph/projects/` 与 `outputs/`，均已忽略；核对源码 HEAD、版本与索引身份后复用。
+- 搜索计时在命令退出并收齐原始输出时停止，解析、转换、评分、落盘与 viewer 排除。提取共享评分/汇总，保留现有 evaluator 兼容入口和计时语义。
+- 保存正常零命中、错误和取消后的部分报告；补充 subprocess 超时/取消回收、路径隔离、协议校验及 viewer 兼容测试。
+- 用户安装的 CodeGraph 1.6.2 已通过真实 Java 小样本与跨运行索引复用验证；按用户确认使用 `init ROOT --yes`。完整 benchmark 尚未执行。
+- 更新 README、spec、plan 和相关项目文档。
+
+## 2026-10-24 — Trace 搜索任务答案兜底
+
+- 分片已有文件级 gold、但缺少函数或类时，每条 trace 批量调用一次 LLM，从该分片事件中提议符号；仅接受原 gold 文件中经 base-commit Java AST 确认的函数与类，无有效符号仍跳过该分片。
+- 保持原有 query 批量生成顺序和文件级证据门禁；新 query 的 provenance 记录答案来源，以及兜底调用的 prompt 和原始响应，便于复核。
+
 ## 2026-10-15 — Evaluation F1 指标
 
 - query 自身答案和 `query_plus_trace_answer` 同时新增 `file_f1` 与 `function_f1`；前者基于

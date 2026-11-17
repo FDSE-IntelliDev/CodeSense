@@ -135,6 +135,24 @@ refactor: write all source in English, keep the docs in Chinese
 
 ## 5. 接着做什么
 
+### 新增：CodeGraph search baseline（2026-11-01，已实现）
+
+先读 [入口 README](evaluation/codegraph/README.md)、
+[spec](docs/superpowers/specs/2026-11-01-codegraph-search-baseline-design.md) 与
+[plan](docs/superpowers/plans/2026-11-01-codegraph-search-baseline.md)。本期只调用固定发布
+版本的 `codegraph query`；不接 Agent/MCP 或 explore，不要求 clone/build 工具源码。
+2026-11-02 用户确认：目标源码复用 evaluation/projects/ 的 repo/commit 缓存，缺失时才 clone；
+CodeGraph 索引放在项目 .codegraph/，准备记录放 evaluation/codegraph/.metadata/，
+输出仍在 evaluation/codegraph/outputs/；仅 CLI 命令
+执行时间计入 search_elapsed，后续解析/评分/viewer 排除。已提取共享评分和汇总，保持
+现有 evaluator 兼容，并实现 adapter、index manager 和 runner。发现设计约束不确定时
+立即停止，与用户讨论。用户手动安装的 1.6.2 已通过真实小样本与索引复用验证，尚未跑完整 benchmark。
+该版本不支持 --local-only，使用 init ROOT --yes；共享 projects/ 已忽略，CodeSense .indexes 不改写。
+用户已指定调试入口 scripts/evaluate_codegraph.py 使用顶部集中定义的硬编码参数，
+参考现有 evaluation.py，直接运行并在 main() 中注入构造函数，不要求命令行参数。
+
+以下条目保留原交接时的历史状态，不能据此覆盖上述新 spec 的约束。
+
 按性价比排：
 
 ### 高：把已有的抽取接进索引构建

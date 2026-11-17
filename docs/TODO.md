@@ -1,6 +1,6 @@
 # CodeSense 后续工作计划
 
-> 最近同步：2026-08-13
+> 主体历史快照：2026-08-13；2026-11-01 增补 CodeGraph search baseline 设计入口。
 
 > **给后续执行者：** 按任务顺序逐项实施并更新复选框；开始执行前使用 `superpowers:executing-plans` 工作流，确保每项任务都有测试与复核节点。
 
@@ -25,6 +25,25 @@ srctoolkit、标准库 QL、pytest、ruff；可选 OpenAI-compatible LLM、gensi
 - 不提交 `output/`、`runs/`、模型权重、目标项目源码、密钥或机器专属绝对路径。
 
 ---
+
+## 2026-11-01 增量：CodeGraph search baseline
+
+已实现并完成 1.6.2 真实小样本与索引复用验证，完整 benchmark 尚未运行。入口见 [README](../evaluation/codegraph/README.md)、
+[spec](superpowers/specs/2026-11-01-codegraph-search-baseline-design.md) 和
+[plan](superpowers/plans/2026-11-01-codegraph-search-baseline.md)。
+
+- [x] 等价提取共享 gold 校验、评分和汇总，保留旧脚本入口。
+- [x] 适配固定发布版本的原生 query CLI，命令返回后立即停止计时，再解析输出。
+- [x] 2026-11-02 调整为共用 evaluation/projects/ 源码，原生索引独立存于项目 .codegraph/；
+  CodeGraph .metadata/ 保存准备记录，outputs/ 保存报告与 raw。
+- [x] 增加批量 runner、薄入口及现有离线 viewer 兼容报告。
+- [x] 验证本地假 CLI、固定真实 CLI 契约与仓库回归。
+
+只评测 codegraph-search；Agent/MCP、explore、工具源码构建不是本期前提。
+所有生成目录已加入忽略；遇到尚未明确的设计约束立即与用户讨论。
+该 baseline 的调试入口按用户要求采用顶部手动参数（参考 evaluation.py），再注入构造函数；
+这是入口的局部例外，不改变核心 CLI 规则，也不允许业务包读取脚本全局参数。
+下面继续保留原历史快照与长期任务，不代表本次已重新核实所有旧状态。
 
 ## 1. 当前实现程度（2026-08-13 核对）
 
