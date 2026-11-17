@@ -36,6 +36,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+evaluation = [
+    "huggingface_hub>=0.29",
+    "pyarrow>=21",
+]
 dev = [
     "pytest>=7.0",
     "ruff>=0.4",

@@ -1,10 +1,12 @@
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import evaluation.query_mining as query_mining
+from evaluation.function_grounding import FunctionGrounder
 from evaluation.models import CodeLocation, SearchTaskSegment, ToolCall, TraceCase, TraceEvent
 from evaluation.query_mining import (
     MiningBatch,
@@ -396,6 +398,240 @@ def test_no_symbol_gold_avoids_second_model_call(monkeypatch: pytest.MonkeyPatch
     assert batch.eligible_episode_count == 0
     assert batch.skip_reasons == ("no_symbol_gold", "no_symbol_gold")
     assert len(generator.prompts) == 1
+
+
+def test_file_only_gold_uses_ast_validated_llm_function_before_query_generation(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "src/main/java/Pool.java"
+    source.parent.mkdir(parents=True)
+    source.write_text("public class Pool { public void select() {} }", encoding="utf-8")
+    segmentation = json.dumps(
+        {"tasks": [{"event_ids": [1, 2, 3, 4, 5], "summary": "Inspect pool behavior"}]}
+    )
+    fallback = json.dumps(
+        {
+            "tasks": [
+                {
+                    "task_index": 0,
+                    "answer": [
+                        {"file": "src/main/java/Pool.java", "functions": ["select"], "classes": []}
+                    ],
+                }
+            ]
+        }
+    )
+    generator = _Generator(
+        segmentation,
+        fallback,
+        _batch_response((0, "Find where connection selection changes with pool ordering.")),
+    )
+
+    batch = mine_task_queries(
+        _case(),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+        grounder=FunctionGrounder(tmp_path),
+    )
+
+    assert len(batch.queries) == 1
+    assert batch.queries[0].answer == (CodeLocation("src/main/java/Pool.java", ("select",)),)
+    assert batch.queries[0].provenance["answer_source"] == "llm_fallback"
+    assert batch.queries[0].provenance["answer_fallback_prompt"] == generator.prompts[1]
+    assert batch.queries[0].provenance["answer_fallback_output"] == fallback
+    assert len(generator.prompts) == 3
+    assert "src/main/java/Pool.java" in generator.prompts[1]
+    assert "SECRET_PATCH" not in generator.prompts[1]
+
+
+@pytest.mark.parametrize(
+    ("file", "function"),
+    [
+        ("src/main/java/Other.java", "select"),
+        ("src/main/java/Pool.java", "notDeclared"),
+        (["src/main/java/Pool.java"], "select"),
+    ],
+)
+def test_fallback_rejects_symbols_outside_gold_or_java_ast(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, file: object, function: str
+) -> None:
+    _symbol_supervision(monkeypatch, all_file_only=True)
+    source = tmp_path / "src/main/java/Pool.java"
+    source.parent.mkdir(parents=True)
+    source.write_text("public class Pool { public void select() {} }", encoding="utf-8")
+    generator = _Generator(
+        json.dumps({"tasks": [{"event_ids": [1, 2, 3, 4, 5], "summary": "Inspect pool"}]}),
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "task_index": 0,
+                        "answer": [{"file": file, "functions": [function], "classes": []}],
+                    }
+                ]
+            }
+        ),
+    )
+
+    batch = mine_task_queries(
+        _case(),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+        grounder=FunctionGrounder(tmp_path),
+    )
+
+    assert batch.queries == ()
+    assert batch.skip_reasons == ("no_symbol_gold",)
+    assert len(generator.prompts) == 2
+
+
+def test_fallback_accepts_verified_class_and_batches_multiple_tasks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _symbol_supervision(monkeypatch, all_file_only=True)
+    root = tmp_path / "src/main/java"
+    root.mkdir(parents=True)
+    (root / "Pool.java").write_text("public class Pool {}", encoding="utf-8")
+    (root / "Buffer.java").write_text("public class Buffer {}", encoding="utf-8")
+    generator = _Generator(
+        _task_response(),
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "task_index": 0,
+                        "answer": [
+                            {
+                                "file": "src/main/java/Pool.java",
+                                "functions": [],
+                                "classes": ["Pool"],
+                            }
+                        ],
+                    },
+                    {
+                        "task_index": 1,
+                        "answer": [
+                            {
+                                "file": "src/main/java/Buffer.java",
+                                "functions": [],
+                                "classes": ["Buffer"],
+                            }
+                        ],
+                    },
+                ]
+            }
+        ),
+        _batch_response(
+            (0, "Where could pool ordering alter which connection handles a request?"),
+            (1, "What buffering path might amplify write pressure after that choice?"),
+        ),
+    )
+
+    batch = mine_task_queries(
+        _case(two_searches=True),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+        grounder=FunctionGrounder(tmp_path),
+    )
+
+    assert [query.answer[0].classes for query in batch.queries] == [("Pool",), ("Buffer",)]
+    assert [query.query_id for query in batch.queries] == ["trace-1:task:0", "trace-1:task:1"]
+    assert len(generator.prompts) == 3
+
+
+def test_fallback_and_deterministic_answers_keep_search_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _symbol_supervision(monkeypatch, pool_file_only=True)
+    source = tmp_path / "src/main/java/Pool.java"
+    source.parent.mkdir(parents=True)
+    source.write_text("public class Pool {}", encoding="utf-8")
+    generator = _Generator(
+        _task_response(),
+        json.dumps(
+            {
+                "tasks": [
+                    {
+                        "task_index": 0,
+                        "answer": [
+                            {
+                                "file": "src/main/java/Pool.java",
+                                "functions": [],
+                                "classes": ["Pool"],
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        _batch_response(
+            (0, "Where could pool ordering alter which connection handles a request?"),
+            (1, "What buffering path might amplify write pressure after that choice?"),
+        ),
+    )
+
+    batch = mine_task_queries(
+        _case(two_searches=True),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+        grounder=FunctionGrounder(tmp_path),
+    )
+
+    assert [query.query_id for query in batch.queries] == ["trace-1:task:0", "trace-1:task:1"]
+    assert [query.provenance["answer_source"] for query in batch.queries] == [
+        "llm_fallback",
+        "deterministic",
+    ]
+    assert batch.queries[1].answer == (CodeLocation("src/main/java/Buffer.java", (), ("Buffer",)),)
+
+
+def test_misordered_fallback_batch_does_not_pair_symbols_with_other_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _symbol_supervision(monkeypatch, all_file_only=True)
+    generator = _Generator(
+        _task_response(),
+        json.dumps(
+            {
+                "tasks": [
+                    {"task_index": 1, "answer": []},
+                    {"task_index": 0, "answer": []},
+                ]
+            }
+        ),
+    )
+
+    batch = mine_task_queries(
+        _case(two_searches=True),
+        generator,
+        segmentation_prompt_version="task-segment-v1",
+        query_prompt_version="task-query-v1",
+        max_segmentation_prompt_chars=200000,
+        grounder=FunctionGrounder(tmp_path),
+    )
+
+    assert batch.queries == ()
+    assert batch.skip_reasons == ("no_symbol_gold", "no_symbol_gold")
+    assert len(generator.prompts) == 2
+
+
+def test_fallback_prompt_example_uses_actual_task_index() -> None:
+    segment = SearchTaskSegment((6, 7, 8, 9), "Inspect buffer behavior")
+    supervised = SupervisedTask((CodeLocation("src/main/java/Buffer.java", ()),), (), (), (), ())
+
+    prompt = query_mining._build_answer_fallback_prompt(
+        _case(two_searches=True), ((1, segment, supervised),)
+    )
+
+    assert 'Format: {"tasks":[{"task_index":1' in prompt
 
 
 def test_missing_batch_item_does_not_misalign_answers(monkeypatch: pytest.MonkeyPatch) -> None:

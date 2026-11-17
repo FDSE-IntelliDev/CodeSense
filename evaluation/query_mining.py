@@ -6,11 +6,11 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 from evaluation.function_grounding import FunctionGrounder
-from evaluation.models import PreparedQuery, SearchTaskSegment, TraceCase, TraceEvent
+from evaluation.models import CodeLocation, PreparedQuery, SearchTaskSegment, TraceCase, TraceEvent
 from evaluation.task_segmentation import (
     build_segmentation_prompt,
     parse_task_segments,
@@ -237,6 +237,93 @@ Wrap all items in {{"queries": [...]}}. Use the original task_index values; do n
 """.strip()
 
 
+def _build_answer_fallback_prompt(
+    case: TraceCase, tasks: Sequence[tuple[int, SearchTaskSegment, SupervisedTask]]
+) -> str:
+    """Ask for symbols only within already confirmed task-level gold files."""
+    example_index = tasks[0][0]
+    by_id = {event.index: event for event in case.events}
+    blocks = []
+    for task_index, segment, supervised in tasks:
+        context = "\n".join(
+            render_trace_event(by_id[index])
+            for index in segment.event_ids
+            if by_id[index].role.lower() in {"assistant", "tool"}
+        )
+        files = [location.file for location in supervised.answer]
+        blocks.append(
+            f"task_index {task_index}: {segment.summary}\n"
+            f"Allowed gold files: {json.dumps(files)}\n"
+            f"Selected trace events:\n{context or '(none)'}"
+        )
+    return f"""Extract Java code symbols investigated by each search task.
+
+Issue statement:
+{case.issue_statement}
+
+{chr(10).join(blocks)}
+
+Return one JSON object with a tasks array in the same task_index order. For each task,
+report only functions or classes supported by its selected events and belonging to its
+allowed gold files. Do not use the final issue answer, reference patch, candidate files,
+or facts from other tasks. Omit uncertain symbols; an empty answer is allowed.
+Format: {{"tasks":[{{"task_index":{example_index},"answer":[{{"file":"path/to/File.java",
+"functions":["methodName"],"classes":["ClassName"]}}]}}]}}
+""".strip()
+
+
+def _parse_answer_fallback(
+    raw: str | None, expected_indices: tuple[int, ...]
+) -> tuple[object, ...] | None:
+    """Reject batches whose task positions could mispair symbols and gold."""
+    payload = _json_payload(raw) if isinstance(raw, str) else None
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("tasks"), list):
+        return None
+    rows = payload["tasks"]
+    if len(rows) != len(expected_indices) or any(
+        not isinstance(row, Mapping)
+        or type(row.get("task_index")) is not int
+        or row["task_index"] != index
+        for row, index in zip(rows, expected_indices, strict=True)
+    ):
+        return None
+    return tuple(row.get("answer") for row in rows)
+
+
+def _ground_fallback_answer(
+    supervised: SupervisedTask, raw_answer: object, grounder: FunctionGrounder
+) -> SupervisedTask | None:
+    """Keep only AST-verified symbols in deterministic file-level gold."""
+    if not isinstance(raw_answer, list):
+        return None
+    allowed = {location.file for location in supervised.answer}
+    found: dict[str, tuple[list[str], list[str]]] = {}
+    for item in raw_answer:
+        if not isinstance(item, Mapping):
+            continue
+        file = item.get("file")
+        if not isinstance(file, str) or file not in allowed:
+            continue
+        functions = _string_tuple(item.get("functions"))
+        classes = _string_tuple(item.get("classes"))
+        if functions is None or classes is None:
+            continue
+        merged_functions, merged_classes = found.setdefault(file, ([], []))
+        merged_functions.extend(grounder.existing_functions(file, functions))
+        merged_classes.extend(grounder.existing_classes(file, classes))
+    if not any(functions or classes for functions, classes in found.values()):
+        return None
+    answer = tuple(
+        CodeLocation(
+            location.file,
+            tuple(dict.fromkeys(found.get(location.file, ([], []))[0])),
+            tuple(dict.fromkeys(found.get(location.file, ([], []))[1])),
+        )
+        for location in supervised.answer
+    )
+    return replace(supervised, answer=answer)
+
+
 def mine_task_queries(
     case: TraceCase,
     generator: QueryGenerator,
@@ -264,6 +351,10 @@ def mine_task_queries(
     by_id = {event.index: event for event in case.events}
     skipped = list(segmentation.skip_reasons)
     eligible_tasks: list[tuple[int, SearchTaskSegment, SupervisedTask]] = []
+    fallback_tasks: list[tuple[int, SearchTaskSegment, SupervisedTask]] = []
+    fallback_indices: set[int] = set()
+    fallback_prompt: str | None = None
+    fallback_output: str | None = None
     model = getattr(generator, "model", None)
 
     for task_index, segment in enumerate(segmentation.segments):
@@ -274,9 +365,32 @@ def mine_task_queries(
             skipped.append("no_task_gold")
             continue
         if not any(location.functions or location.classes for location in supervised.answer):
-            skipped.append("no_symbol_gold")
+            if grounder is None:
+                skipped.append("no_symbol_gold")
+            else:
+                fallback_tasks.append((task_index, segment, supervised))
             continue
         eligible_tasks.append((task_index, segment, supervised))
+
+    if fallback_tasks and grounder is not None:
+        fallback_prompt = _build_answer_fallback_prompt(case, fallback_tasks)
+        fallback_output = generator.generate(fallback_prompt)
+        fallback_answers = _parse_answer_fallback(
+            fallback_output, tuple(index for index, _, _ in fallback_tasks)
+        )
+        for position, (task_index, segment, supervised) in enumerate(fallback_tasks):
+            grounded = (
+                _ground_fallback_answer(supervised, fallback_answers[position], grounder)
+                if fallback_answers is not None
+                else None
+            )
+            if grounded is None:
+                skipped.append("no_symbol_gold")
+                continue
+            eligible_tasks.append((task_index, segment, grounded))
+            fallback_indices.add(task_index)
+
+    eligible_tasks.sort(key=lambda task: task[0])
 
     eligible = len(eligible_tasks)
     if not eligible_tasks:
@@ -306,6 +420,7 @@ def mine_task_queries(
             continue
 
         provenance: dict[str, object] = {
+            "answer_source": "llm_fallback" if task_index in fallback_indices else "deterministic",
             "segmentation_prompt_version": segmentation_prompt_version,
             "segmentation_prompt": segmentation_prompt,
             "segmentation_output": raw_segmentation or "",
@@ -314,6 +429,9 @@ def mine_task_queries(
             "query_reason": generated.reason,
             "candidate_count": len(supervised.candidate_answers),
         }
+        if task_index in fallback_indices:
+            provenance["answer_fallback_prompt"] = fallback_prompt
+            provenance["answer_fallback_output"] = fallback_output
         if model:
             provenance["model"] = model
         queries.append(
