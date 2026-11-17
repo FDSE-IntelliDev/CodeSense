@@ -13,6 +13,58 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "evaluation.py"
 
 
+def test_codegen_primary_metrics_and_hit_sources_are_preserved() -> None:
+    from codesense.search import CodegenSupplementation, Hit, SearchResult
+
+    module = _load_script()
+    first = Hit(1, 1, "run", "method", "A.java", 1, 0.1)
+    second = Hit(2, 2, "work", "method", "B.java", 1, 0.9)
+    calls = []
+
+    class Project:
+        def search(self, query, **kwargs):
+            calls.append(kwargs)
+            return SearchResult(
+                query,
+                [first, second],
+                "codegen",
+                "original",
+                supplementation=CodegenSupplementation((first,), True, (2,)),
+            )
+
+    result = module._evaluate_query(
+        Project(),
+        {
+            "query": "work",
+            "answer": [{"file": "B.java", "functions": ["work"]}],
+        },
+        routes=("codegen",),
+        limit=20,
+        metric_cutoffs=(1, 5, 20),
+    )["routes"]["codegen"]
+    assert calls == [{"route": "codegen", "limit": 20}]
+    assert result["metrics"]["file_recall"] == 1
+    assert result["primary"]["metrics"]["file_recall"] == 0
+    assert result["metrics"]["at_k"]["1"]["file_recall"] == 0
+    assert result["metrics"]["at_k"]["5"]["file_recall"] == 1
+    assert result["retrieval_stats"]["backfill_count"] == 1
+    assert result["retrieval_mode"] == "codegen_with_lexical_backfill"
+    assert result["supplementation"]["relation_verified"] is False
+    assert [hit["source"] for hit in result["hits"]] == ["codegen", "lexical_backfill"]
+    assert result["script"] == "original" and result["route_fidelity"] is True
+
+
+@pytest.mark.parametrize("limit,cutoffs", [(20, (50,)), (21, ())])
+def test_invalid_budget_fails_before_evaluation_side_effects(monkeypatch, limit, cutoffs) -> None:
+    module = _load_script()
+    module.SEARCH_LIMIT = limit
+    module.METRIC_CUTOFFS = cutoffs
+    module.ROUTES = ("codegen",)
+    monkeypatch.setattr(module, "_read_jsonl", lambda *a: pytest.fail("read benchmark"))
+    with pytest.raises(ValueError):
+        module.main()
+
+
 def _load_script() -> ModuleType:
     assert SCRIPT.is_file(), "scripts/evaluation.py must provide the benchmark entry point"
     spec = importlib.util.spec_from_file_location("codesense_evaluation_script", SCRIPT)
@@ -1298,12 +1350,12 @@ def test_load_viewer_type_prefers_repository_package_when_run_from_scripts(
     scripts = root / "scripts"
     remaining_paths = [path for path in sys.path if path not in {str(root), str(scripts)}]
     monkeypatch.setattr(sys, "path", [str(scripts), str(root), *remaining_paths])
-    monkeypatch.delitem(sys.modules, "evaluation.live_results", raising=False)
+    monkeypatch.delitem(sys.modules, "evaluation.viewer.live", raising=False)
     monkeypatch.delitem(sys.modules, "evaluation", raising=False)
 
     viewer_type = module._load_viewer_type()
 
-    assert viewer_type.__module__ == "evaluation.live_results"
+    assert viewer_type.__module__ == "evaluation.viewer.live"
 
 
 def test_viewer_startup_and_publish_failures_do_not_stop_the_report(

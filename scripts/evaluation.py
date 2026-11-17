@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import sys
 import threading
 import time
@@ -15,6 +14,7 @@ from typing import Any, Protocol
 
 from codesense import Project
 from codesense.llm import LlmConfig
+from codesense.llm.codegen import CODEGEN_CANDIDATE_LIMIT
 
 # Edit these values before running the evaluation. Parameters intentionally do
 # not come from a CLI, matching the other manual debugging scripts.
@@ -32,6 +32,7 @@ ROUTES = ("lexical", "planned", "codegen")
 # ROUTES = ("lexical", "planned")
 # ROUTES = ["codegen"]
 SEARCH_LIMIT = 20
+METRIC_CUTOFFS = (1, 5, 10, 20)
 QUERY_LIMIT = 0
 # Optional benchmark slicing. ``RUN_ONLY`` takes precedence when both modes
 # are enabled; identifiers are matched against each record's ``query_id``.
@@ -57,11 +58,94 @@ with suppress(ValueError):
 sys.path.insert(0, str(_ROOT))
 
 from evaluation.repo_cache import resolve_repo  # noqa: E402
-
-#: Gold fields checked against the checkout, in the order they are reported.
-_GOLD_FIELDS = ("answer", "trace_answer", "candidate_answers")
-#: Characters that make a gold path a glob rather than a real file location.
-_GLOB_CHARS = frozenset("*?[]")
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _class_pair_dict as _class_pair_dict,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _f1 as _f1,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _function_name as _function_name,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _gold_path_problem as _gold_path_problem,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _gold_problems as _gold_problems,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _hit_file as _hit_file,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _hit_kind as _hit_kind,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _hit_name as _hit_name,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _integers as _integers,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _is_test_file as _is_test_file,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _location_metrics as _location_metrics,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _mapping as _mapping,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _mappings as _mappings,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _merge_locations as _merge_locations,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _pair_dict as _pair_dict,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _path as _path,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _primary_gold_invalid as _primary_gold_invalid,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _ratio as _ratio,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _score as _score,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _scoreable_locations as _scoreable_locations,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _sequence as _sequence,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _strings as _strings,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _unique as _unique,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    _unique_pairs as _unique_pairs,
+)
+from evaluation.retrieval_metrics import (  # noqa: E402
+    normalise_metric_cutoffs,
+    retrieval_stats,
+)
+from evaluation.retrieval_report import (  # noqa: E402
+    _latency_stats as _latency_stats,
+)
+from evaluation.retrieval_report import (  # noqa: E402
+    _mean as _mean,
+)
+from evaluation.retrieval_report import (  # noqa: E402
+    _summarize as _summarize,
+)
+from evaluation.retrieval_report import (  # noqa: E402
+    _trace_coverage as _trace_coverage,
+)
 
 
 class _Viewer(Protocol):
@@ -78,6 +162,9 @@ class _Viewer(Protocol):
 
 def main() -> int:
     """Load the benchmark, prepare repositories, search, score, and save."""
+    cutoffs = normalise_metric_cutoffs(METRIC_CUTOFFS, limit=SEARCH_LIMIT)
+    if "codegen" in ROUTES and SEARCH_LIMIT > CODEGEN_CANDIDATE_LIMIT:
+        raise ValueError(f"codegen SEARCH_LIMIT must not exceed {CODEGEN_CANDIDATE_LIMIT}")
     records = _read_jsonl(Path(BENCHMARK).expanduser())
     selection = {
         "run_only": RUN_ONLY,
@@ -98,6 +185,8 @@ def main() -> int:
             "benchmark": str(Path(BENCHMARK).expanduser()),
             "routes": list(ROUTES),
             "search_limit": SEARCH_LIMIT,
+            "metric_cutoffs": list(cutoffs),
+            "codegen_candidate_limit": CODEGEN_CANDIDATE_LIMIT,
             "query_limit": QUERY_LIMIT,
             "include_test_files": INCLUDE_TEST_FILES,
             "selection": selection,
@@ -148,6 +237,7 @@ def main() -> int:
                     limit=SEARCH_LIMIT,
                     include_test_files=INCLUDE_TEST_FILES,
                     root=project_roots.get(key),
+                    metric_cutoffs=cutoffs,
                 )
             else:
                 evaluation = _failed_query(
@@ -184,6 +274,8 @@ def main() -> int:
             "config": {
                 "routes": list(ROUTES),
                 "search_limit": SEARCH_LIMIT,
+                "metric_cutoffs": list(cutoffs),
+                "codegen_candidate_limit": CODEGEN_CANDIDATE_LIMIT,
                 "query_limit": QUERY_LIMIT,
                 "selection": selection,
                 "include_test_files": INCLUDE_TEST_FILES,
@@ -231,7 +323,7 @@ def _load_viewer_type() -> Any:
     with suppress(ValueError):
         sys.path.remove(root)
     sys.path.insert(0, root)
-    from evaluation.live_results import LiveEvaluationViewer
+    from evaluation.viewer import LiveEvaluationViewer
 
     return LiveEvaluationViewer
 
@@ -311,6 +403,7 @@ def _evaluate_query(
     limit: int,
     include_test_files: bool = False,
     root: Path | None = None,
+    metric_cutoffs: Sequence[int] = (),
 ) -> dict[str, object]:
     """Run one benchmark query through each route and retain inspectable hits.
 
@@ -320,6 +413,7 @@ def _evaluate_query(
     rather than allowed to deflate recall. Problems on bonus gold are recorded
     for inspection but do not skip the case.
     """
+    cutoffs = normalise_metric_cutoffs(metric_cutoffs, limit=limit)
     query = str(record.get("query") or "").strip()
     answers = list(_mappings(record.get("answer")))
     trace_answers = list(_mappings(record.get("trace_answer")))
@@ -358,6 +452,7 @@ def _evaluate_query(
                 candidates,
                 trace_answers=trace_answers,
                 include_test_files=include_test_files,
+                metric_cutoffs=cutoffs,
             )
             route_result = {
                 "actual_route": result.route,
@@ -376,6 +471,49 @@ def _evaluate_query(
                     for hit, label in zip(result.hits, labels, strict=True)
                 ],
             }
+            supplementation = getattr(result, "supplementation", None)
+            if result.route == "codegen" and supplementation is not None:
+                primary_hits = supplementation.primary_hits
+                primary_metrics, primary_labels = (
+                    _score(
+                        primary_hits,
+                        answers,
+                        candidates,
+                        trace_answers=trace_answers,
+                        include_test_files=include_test_files,
+                        metric_cutoffs=cutoffs,
+                    )
+                    if supplementation.attempted
+                    else (metrics, labels)
+                )
+                added_ids = set(supplementation.supplemented_symbol_ids)
+                route_result.update(
+                    retrieval_mode="codegen_with_lexical_backfill" if added_ids else "codegen",
+                    primary={
+                        "hits": [
+                            {**_hit_dict(hit), "label": label}
+                            for hit, label in zip(primary_hits, primary_labels, strict=True)
+                        ],
+                        "metrics": primary_metrics,
+                    },
+                    supplementation={
+                        "attempted": supplementation.attempted,
+                        "accepted_count": len(added_ids),
+                        "error": supplementation.error,
+                        "relation_verified": False if supplementation.attempted else None,
+                    },
+                )
+                for hit, saved in zip(result.hits, route_result["hits"], strict=True):
+                    saved["source"] = (
+                        "lexical_backfill" if hit.symbol_id in added_ids else "codegen"
+                    )
+            route_result["retrieval_stats"] = retrieval_stats(
+                result.hits,
+                requested_limit=limit,
+                primary_count=len(supplementation.primary_hits)
+                if supplementation is not None
+                else None,
+            )
             route_results[route] = route_result
         except Exception as exc:  # noqa: BLE001 -- preserve other route results
             route_results[route] = {
@@ -403,176 +541,6 @@ def _failed_query(
     }
 
 
-def _gold_problems(record: Mapping[str, object], root: Path) -> list[dict[str, str]]:
-    """List every gold path that is a glob or absent from the checked-out tree.
-
-    Deduplicated by path so a file listed as both primary and bonus gold is
-    reported once, under the first field that names it.
-    """
-    problems: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for field_name in _GOLD_FIELDS:
-        for location in _mappings(record.get(field_name)):
-            file = _path(location.get("file"))
-            if not file or file in seen:
-                continue
-            seen.add(file)
-            reason = _gold_path_problem(file, root)
-            if reason is not None:
-                problems.append({"file": file, "reason": reason, "field": field_name})
-    return problems
-
-
-def _gold_path_problem(file: str, root: Path) -> str | None:
-    """Classify one gold path: ``glob``, ``missing``, or None when it is valid."""
-    if any(character in file for character in _GLOB_CHARS):
-        return "glob"
-    if not (root / file).exists():
-        return "missing"
-    return None
-
-
-def _primary_gold_invalid(
-    usable_answers: Sequence[Mapping[str, object]],
-    problems: Sequence[Mapping[str, str]],
-) -> bool:
-    """True when any scoreable primary gold path cannot be trusted."""
-    invalid = {problem["file"] for problem in problems}
-    return any(_path(answer.get("file")) in invalid for answer in usable_answers)
-
-
-def _score(
-    hits: Sequence[object],
-    answers: Sequence[Mapping[str, object]],
-    candidate_answers: Sequence[Mapping[str, object]],
-    *,
-    trace_answers: Sequence[Mapping[str, object]] = (),
-    include_test_files: bool,
-) -> tuple[dict[str, object], list[str]]:
-    """Score query gold, the augmented gold, and trace-only bonus coverage."""
-    primary = _location_metrics(hits, answers, include_test_files=include_test_files)
-    trace = _location_metrics(hits, trace_answers, include_test_files=include_test_files)
-    augmented = _location_metrics(
-        hits,
-        (*answers, *trace_answers),
-        include_test_files=include_test_files,
-    )
-    gold_file_set = set(_strings(primary.get("gold_files")))
-    trace_file_set = set(_strings(trace.get("gold_files"))) - gold_file_set
-    candidate_files = (
-        set(
-            _unique(
-                _path(answer.get("file"))
-                for answer in _scoreable_locations(
-                    candidate_answers,
-                    include_test_files=include_test_files,
-                )
-            )
-        )
-        - gold_file_set
-        - trace_file_set
-    )
-    hit_paths = [_hit_file(hit) for hit in hits]
-    labels = [
-        (
-            "gold_hit"
-            if path in gold_file_set
-            else "trace_answer_hit"
-            if path in trace_file_set
-            else "candidate_hit"
-            if path in candidate_files
-            else "unlabeled_hit"
-        )
-        for path in hit_paths
-    ]
-    metrics = dict(primary)
-    metrics["query_plus_trace_answer"] = augmented
-    metrics["trace_answer"] = {
-        "files": trace["gold_files"],
-        "functions": trace["gold_functions"],
-        "classes": trace["gold_classes"],
-        "matched_files": trace["matched_files"],
-        "matched_functions": trace["matched_functions"],
-        "matched_classes": trace["matched_classes"],
-        "file_recall": trace["file_recall"],
-        "function_recall": trace["function_recall"],
-        "class_recall": trace["class_recall"],
-    }
-    return metrics, labels
-
-
-def _location_metrics(
-    hits: Sequence[object],
-    locations: Sequence[Mapping[str, object]],
-    *,
-    include_test_files: bool,
-) -> dict[str, object]:
-    """Compute one consistent metric set for a collection of answer locations."""
-    gold_locations = _scoreable_locations(
-        locations,
-        include_test_files=include_test_files,
-    )
-    gold_files = _unique(_path(location.get("file")) for location in gold_locations)
-    gold_file_set = set(gold_files)
-    hit_paths = [_hit_file(hit) for hit in hits]
-    hit_files = _unique(hit_paths)
-    hit_file_set = set(hit_files)
-    matched_files = [file for file in gold_files if file in hit_file_set]
-    first_gold_rank = next(
-        (index for index, path in enumerate(hit_paths, 1) if path in gold_file_set),
-        None,
-    )
-
-    gold_functions = _unique_pairs(
-        (_path(location.get("file")), _function_name(function))
-        for location in gold_locations
-        for function in _strings(location.get("functions"))
-    )
-    hit_functions = _unique_pairs((_hit_file(hit), _function_name(_hit_name(hit))) for hit in hits)
-    hit_function_set = set(hit_functions)
-    matched_functions = [pair for pair in gold_functions if pair in hit_function_set]
-    file_precision = _ratio(len(matched_files), len(hit_files))
-    file_recall = _ratio(len(matched_files), len(gold_files))
-    function_precision = (
-        _ratio(len(matched_functions), len(hit_functions)) if gold_functions else None
-    )
-    function_recall = (
-        _ratio(len(matched_functions), len(gold_functions)) if gold_functions else None
-    )
-    gold_classes = _unique_pairs(
-        (_path(location.get("file")), name)
-        for location in gold_locations
-        for name in _strings(location.get("classes"))
-    )
-    # Method hits sharing a class name do not prove the class was retrieved.
-    hit_classes = _unique_pairs(
-        (_hit_file(hit), _hit_name(hit)) for hit in hits if _hit_kind(hit) == "class"
-    )
-    hit_class_set = set(hit_classes)
-    matched_classes = [pair for pair in gold_classes if pair in hit_class_set]
-    class_precision = _ratio(len(matched_classes), len(hit_classes)) if gold_classes else None
-    class_recall = _ratio(len(matched_classes), len(gold_classes)) if gold_classes else None
-    return {
-        "gold_files": gold_files,
-        "gold_functions": [_pair_dict(pair) for pair in gold_functions],
-        "matched_files": matched_files,
-        "matched_functions": [_pair_dict(pair) for pair in matched_functions],
-        "gold_classes": [_class_pair_dict(pair) for pair in gold_classes],
-        "matched_classes": [_class_pair_dict(pair) for pair in matched_classes],
-        "observed_file_precision": file_precision,
-        "file_recall": file_recall,
-        "file_f1": _f1(file_precision, file_recall),
-        "first_gold_rank": first_gold_rank,
-        "mrr": 1 / first_gold_rank if first_gold_rank is not None else 0.0,
-        "function_precision": function_precision,
-        "function_recall": function_recall,
-        "function_f1": _f1(function_precision, function_recall),
-        "class_precision": class_precision,
-        "class_recall": class_recall,
-        "class_f1": _f1(class_precision, class_recall),
-    }
-
-
 def _hit_dict(hit: object) -> dict[str, object]:
     return {
         "rank": getattr(hit, "rank", 0),
@@ -583,159 +551,6 @@ def _hit_dict(hit: object) -> dict[str, object]:
         "score": getattr(hit, "score", 0.0),
         "why": getattr(hit, "why", ""),
     }
-
-
-def _trace_coverage(
-    cases: Sequence[Mapping[str, object]],
-    routes: Sequence[str],
-    *,
-    include_test_files: bool,
-) -> list[dict[str, object]]:
-    """Measure how the union of each trace's query hits covers its final answer."""
-    grouped: dict[tuple[str, str, str], list[Mapping[str, object]]] = {}
-    for case in cases:
-        trajectory = str(case.get("trajectory_id") or case.get("query_id") or "")
-        key = (
-            str(case.get("repo") or ""),
-            str(case.get("instance_id") or ""),
-            trajectory,
-        )
-        grouped.setdefault(key, []).append(case)
-
-    coverage: list[dict[str, object]] = []
-    for (repo, instance_id, trajectory_id), trace_cases in grouped.items():
-        trace_answers = _merge_locations(
-            *(
-                _scoreable_locations(
-                    _mappings(_mapping(case.get("evaluation")).get("trace_answer")),
-                    include_test_files=include_test_files,
-                )
-                for case in trace_cases
-            )
-        )
-        # Some mined traces have no patch-derived final answer. They cannot
-        # contribute a meaningful coverage denominator, so keep them only in
-        # per-query evaluation and omit them from this secondary aggregate.
-        if not trace_answers:
-            continue
-        route_coverage: dict[str, object] = {}
-        for route in routes:
-            # A degraded query still returned hits, so end-to-end coverage counts
-            # it; route fidelity is reported separately rather than used to drop
-            # the fallback's contribution.
-            completed_results = [
-                result
-                for case in trace_cases
-                for evaluation in [_mapping(case.get("evaluation"))]
-                if not evaluation.get("skipped")
-                for result in [_mapping(_mapping(evaluation.get("routes")).get(route))]
-                if "metrics" in result
-            ]
-            hits = [hit for result in completed_results for hit in _mappings(result.get("hits"))]
-            metrics = _location_metrics(
-                hits,
-                trace_answers,
-                include_test_files=include_test_files,
-            )
-            route_coverage[route] = {
-                "completed_queries": len(completed_results),
-                "faithful_queries": sum(
-                    bool(result.get("route_fidelity")) for result in completed_results
-                ),
-                "matched_files": metrics["matched_files"],
-                "matched_functions": metrics["matched_functions"],
-                "matched_classes": metrics["matched_classes"],
-                "file_recall": metrics["file_recall"],
-                "function_recall": metrics["function_recall"],
-                "class_recall": metrics["class_recall"],
-            }
-        coverage.append(
-            {
-                "repo": repo,
-                "instance_id": instance_id,
-                "trajectory_id": trajectory_id,
-                "query_count": len(trace_cases),
-                "trace_answer": trace_answers,
-                "routes": route_coverage,
-            }
-        )
-    return coverage
-
-
-def _summarize(
-    cases: Sequence[Mapping[str, object]],
-    routes: Sequence[str],
-    *,
-    trace_coverage: Sequence[Mapping[str, object]] = (),
-) -> dict[str, object]:
-    summary: dict[str, object] = {}
-    for route in routes:
-        results = [
-            route_result
-            for case in cases
-            for evaluation in [_mapping(case.get("evaluation"))]
-            if not evaluation.get("skipped")
-            for route_result in [_mapping(_mapping(evaluation.get("routes")).get(route))]
-        ]
-        valid = [result for result in results if "metrics" in result]
-        faithful = [result for result in valid if result.get("route_fidelity")]
-        metrics = [_mapping(result.get("metrics")) for result in valid]
-        augmented = [_mapping(metric.get("query_plus_trace_answer")) for metric in metrics]
-        trace_metrics = [
-            _mapping(_mapping(trace.get("routes")).get(route)) for trace in trace_coverage
-        ]
-        summary[route] = {
-            "queries": len(results),
-            "completed": len(valid),
-            "errors": sum("error" in result for result in results),
-            # Route fidelity is reported apart from retrieval quality: `completed`
-            # counts every search that returned hits (faithful or degraded), while
-            # `degraded` isolates how many fell back to another route.
-            "degraded": len(valid) - len(faithful),
-            "route_fidelity": _ratio(len(faithful), len(valid)),
-            "latency": {
-                "wall_elapsed": _latency_stats(result.get("wall_elapsed") for result in valid),
-                "search_elapsed": _latency_stats(result.get("elapsed") for result in valid),
-                "faithful_wall_elapsed": _latency_stats(
-                    result.get("wall_elapsed") for result in faithful
-                ),
-            },
-            "observed_file_precision": _mean(
-                metric.get("observed_file_precision") for metric in metrics
-            ),
-            "file_recall": _mean(metric.get("file_recall") for metric in metrics),
-            "file_f1": _mean(metric.get("file_f1") for metric in metrics),
-            "mrr": _mean(metric.get("mrr") for metric in metrics),
-            "function_precision": _mean(metric.get("function_precision") for metric in metrics),
-            "function_recall": _mean(metric.get("function_recall") for metric in metrics),
-            "function_f1": _mean(metric.get("function_f1") for metric in metrics),
-            "class_precision": _mean(metric.get("class_precision") for metric in metrics),
-            "class_recall": _mean(metric.get("class_recall") for metric in metrics),
-            "class_f1": _mean(metric.get("class_f1") for metric in metrics),
-            "query_plus_trace_answer": {
-                "observed_file_precision": _mean(
-                    metric.get("observed_file_precision") for metric in augmented
-                ),
-                "file_recall": _mean(metric.get("file_recall") for metric in augmented),
-                "file_f1": _mean(metric.get("file_f1") for metric in augmented),
-                "mrr": _mean(metric.get("mrr") for metric in augmented),
-                "function_precision": _mean(
-                    metric.get("function_precision") for metric in augmented
-                ),
-                "function_recall": _mean(metric.get("function_recall") for metric in augmented),
-                "function_f1": _mean(metric.get("function_f1") for metric in augmented),
-                "class_precision": _mean(metric.get("class_precision") for metric in augmented),
-                "class_recall": _mean(metric.get("class_recall") for metric in augmented),
-                "class_f1": _mean(metric.get("class_f1") for metric in augmented),
-            },
-            "trace_answer_coverage": {
-                "traces": len(trace_metrics),
-                "file_recall": _mean(metric.get("file_recall") for metric in trace_metrics),
-                "function_recall": _mean(metric.get("function_recall") for metric in trace_metrics),
-                "class_recall": _mean(metric.get("class_recall") for metric in trace_metrics),
-            },
-        }
-    return summary
 
 
 def _llm() -> LlmConfig | None:
@@ -797,164 +612,9 @@ def _select_records(
     return list(records)
 
 
-def _is_test_file(file: str) -> bool:
-    path = _path(file).lower()
-    parts = path.split("/")
-    return (
-        "/src/test/" in f"/{path}/"
-        or any(part in {"test", "tests"} for part in parts[:-1])
-        or (bool(parts) and parts[-1].endswith("test.java"))
-    )
-
-
-def _path(value: object) -> str:
-    return str(value or "").strip().replace("\\", "/").removeprefix("./")
-
-
 def _text_or_none(value: object) -> str | None:
     """Normalize an optional string field, treating blank as absent."""
     return value.strip() if isinstance(value, str) and value.strip() else None
-
-
-def _function_name(value: object) -> str:
-    return str(value or "").strip().split("(", 1)[0].rsplit(".", 1)[-1]
-
-
-def _mappings(value: object) -> tuple[Mapping[str, object], ...]:
-    return tuple(item for item in _sequence(value) if isinstance(item, Mapping))
-
-
-def _mapping(value: object) -> Mapping[str, object]:
-    return value if isinstance(value, Mapping) else {}
-
-
-def _hit_file(hit: object) -> str:
-    """Read a normalized hit path from either runtime objects or saved mappings."""
-    value = hit.get("file") if isinstance(hit, Mapping) else getattr(hit, "file", "")
-    return _path(value)
-
-
-def _hit_name(hit: object) -> str:
-    """Read a hit name from either runtime objects or saved mappings."""
-    value = hit.get("name") if isinstance(hit, Mapping) else getattr(hit, "name", "")
-    return str(value or "")
-
-
-def _hit_kind(hit: object) -> str:
-    """Read the symbol kind from runtime hits or saved JSON hits."""
-    value = hit.get("kind") if isinstance(hit, Mapping) else getattr(hit, "kind", "")
-    return str(value or "")
-
-
-def _integers(value: object) -> tuple[int, ...]:
-    return tuple(
-        item for item in _sequence(value) if isinstance(item, int) and not isinstance(item, bool)
-    )
-
-
-def _strings(value: object) -> tuple[str, ...]:
-    return tuple(item for item in _sequence(value) if isinstance(item, str) and item.strip())
-
-
-def _sequence(value: object) -> Sequence[object]:
-    return value if isinstance(value, Sequence) and not isinstance(value, (str, bytes)) else ()
-
-
-def _unique(values: Any) -> list[str]:
-    return list(dict.fromkeys(value for value in values if value))
-
-
-def _unique_pairs(values: Any) -> list[tuple[str, str]]:
-    return list(dict.fromkeys(pair for pair in values if all(pair)))
-
-
-def _merge_locations(
-    *groups: Sequence[Mapping[str, object]],
-) -> list[dict[str, object]]:
-    """Union answer locations by file while preserving first-seen order."""
-    merged: dict[str, dict[str, list[str]]] = {}
-    for group in groups:
-        for location in group:
-            file = _path(location.get("file"))
-            if not file:
-                continue
-            names = merged.setdefault(file, {"functions": [], "classes": []})
-            for key in ("functions", "classes"):
-                for name in _strings(location.get(key)):
-                    if name not in names[key]:
-                        names[key].append(name)
-    return [{"file": file, **names} for file, names in merged.items()]
-
-
-def _scoreable_locations(
-    locations: Sequence[Mapping[str, object]],
-    *,
-    include_test_files: bool,
-) -> list[dict[str, object]]:
-    """Return revision-valid gold while preserving legacy benchmark support.
-
-    New benchmarks annotate every location. A missing file is excluded
-    completely; an existing file remains valid file-level gold while only
-    functions explicitly marked present contribute function-level gold.
-    Records without the annotations retain the previous scoring behaviour.
-    """
-    scoreable: list[dict[str, object]] = []
-    for location in locations:
-        file = str(location.get("file") or "")
-        if location.get("file_exist") is False:
-            continue
-        if not include_test_files and _is_test_file(file):
-            continue
-        functions = list(_strings(location.get("functions")))
-        existence = location.get("function_exist")
-        if isinstance(existence, Mapping):
-            functions = [function for function in functions if existence.get(function) is True]
-        classes = list(_strings(location.get("classes")))
-        class_existence = location.get("class_exist")
-        if isinstance(class_existence, Mapping):
-            classes = [name for name in classes if class_existence.get(name) is True]
-        scoreable.append({**dict(location), "functions": functions, "classes": classes})
-    return scoreable
-
-
-def _pair_dict(pair: tuple[str, str]) -> dict[str, str]:
-    return {"file": pair[0], "function": pair[1]}
-
-
-def _class_pair_dict(pair: tuple[str, str]) -> dict[str, str]:
-    return {"file": pair[0], "class": pair[1]}
-
-
-def _ratio(numerator: int, denominator: int) -> float:
-    return numerator / denominator if denominator else 0.0
-
-
-def _f1(precision: float | None, recall: float | None) -> float | None:
-    """Return the harmonic mean, preserving an undefined metric as ``None``."""
-    if precision is None or recall is None:
-        return None
-    total = precision + recall
-    return 2 * precision * recall / total if total else 0.0
-
-
-def _mean(values: Any) -> float | None:
-    numbers = [float(value) for value in values if isinstance(value, (int, float))]
-    return sum(numbers) / len(numbers) if numbers else None
-
-
-def _latency_stats(values: Any) -> dict[str, float | None]:
-    """Summarize completed task times; P95 uses nearest-rank selection."""
-    numbers = sorted(float(value) for value in values if isinstance(value, (int, float)))
-    if not numbers:
-        return {"mean": None, "median": None, "p95": None}
-    size = len(numbers)
-    middle = size // 2
-    median = numbers[middle] if size % 2 else (numbers[middle - 1] + numbers[middle]) / 2
-    return {
-        "mean": sum(numbers) / size,
-        "median": median,
-        "p95": numbers[math.ceil(0.95 * size) - 1],
-    }
 
 
 if __name__ == "__main__":

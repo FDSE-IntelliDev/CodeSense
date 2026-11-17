@@ -13,6 +13,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
 
+from .runtime import runtime_script
+
 __all__ = ["LiveEvaluationViewer", "LiveResultStore", "viewer_page"]
 
 Event = tuple[str, dict[str, object]]
@@ -97,9 +99,9 @@ class LiveResultStore:
         )
 
 
-def viewer_page() -> str:
+def viewer_page(*, connect: bool = True) -> str:
     """Return the data-independent single-page live evaluation UI."""
-    return r"""<!doctype html>
+    page = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
@@ -150,6 +152,9 @@ def viewer_page() -> str:
     .legend-group + .legend-group { margin-top:12px; }
     .legend-heading { margin-bottom:7px; font-size:12px; font-weight:700; color:var(--ink); }
     code { font:12px ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .ranked { border-collapse:collapse; width:100%; margin:10px 0; font-size:12px; }
+    .ranked th,.ranked td { padding:5px; text-align:left; border-bottom:1px solid var(--line); }
+    details { margin:12px 0; } summary { cursor:pointer; font-weight:600; }
     @media(max-width:760px) { header { position:static; display:block; } #connection { display:inline-block;
       margin-top:9px; } main { padding:12px; } .routes { display:block; } .route { border-right:0;
       border-bottom:1px solid var(--line); } }
@@ -180,6 +185,7 @@ def viewer_page() -> str:
       </div>
     </section><section id="summary"></section><section id="records"></section></main>
   <script>
+    __RUNTIME_SCRIPT__
     const seen = new Set();
     let routeOrder = [];
 
@@ -262,7 +268,7 @@ def viewer_page() -> str:
         const hitStatus = String(hit.label || 'unlabeled_hit');
         const label = '#' + String(hit.rank || 0) + ' ' + String(hit.kind || '') + ' ' +
           String(hit.name || '') + ' — ' + location + ' · ' + metric(hit.score) +
-          ' · ' + hitStatus;
+          ' · ' + hitStatus + (hit.source ? ' · ' + String(hit.source) : '');
         const className = hitStatus === 'gold_hit' ? 'matched' :
           hitStatus === 'trace_answer_hit' ? 'trace-answer' :
           hitStatus === 'candidate_hit' ? 'candidate' : 'extra';
@@ -288,6 +294,41 @@ def viewer_page() -> str:
       parent.append(grid);
     }
 
+    function renderAtK(parent, metrics, title) {
+      const entries = Object.entries(mapping(metrics.at_k)).sort((a,b) => Number(a[0]) - Number(b[0]));
+      if (!entries.length) return;
+      parent.append(element('div', 'block-title', title + ' · K 按代码元素计数'));
+      const table = element('table', 'ranked');
+      const header = element('tr');
+      ['K','File Recall','Function Recall','Class Recall','MRR','有效 query (file/function/class)'].forEach(
+        text => header.append(element('th', '', text)));
+      table.append(header);
+      entries.forEach(([k, raw]) => {
+        const values = mapping(raw);
+        const row = element('tr');
+        row.append(element('td', '', k));
+        ['file_recall','function_recall','class_recall','mrr'].forEach(
+          key => row.append(element('td', '', metric(values[key]))));
+        row.append(element('td', '', values.queries === undefined ? '—' :
+          [values.queries,values.function_queries,values.class_queries].join('/')));
+        table.append(row);
+      });
+      parent.append(table);
+    }
+
+    function renderPrimary(parent, primary) {
+      if (!Object.keys(primary).length) return;
+      const details = element('details');
+      details.append(element('summary', '', '补齐前 primary'));
+      const metrics = mapping(primary.metrics || primary);
+      renderMetrics(details, metrics);
+      renderAtK(details, metrics, 'Primary query answer');
+      renderMetrics(details, mapping(metrics.query_plus_trace_answer));
+      renderAtK(details, mapping(metrics.query_plus_trace_answer), 'Primary query + trace answer');
+      if (Array.isArray(primary.hits)) appendRows(details, hitRows(primary), '没有原始结果');
+      parent.append(details);
+    }
+
     function renderRoute(evaluation, routeName, rawResult) {
       const routeResult = mapping(rawResult);
       const metrics = mapping(routeResult.metrics);
@@ -295,11 +336,27 @@ def viewer_page() -> str:
       section.append(element('h3', '', routeName));
       const actual = routeResult.actual_route ? 'actual: ' + routeResult.actual_route : 'not completed';
       section.append(element('div', 'route-meta', actual + ' · ' + metric(routeResult.elapsed) + 's'));
+      const stats = mapping(routeResult.retrieval_stats);
+      if (Object.keys(stats).length) {
+        section.append(element('div', 'route-meta', '返回 ' + stats.returned_count + ' / 请求 ' +
+          stats.requested_limit + ' · 不同文件 ' + stats.unique_file_count +
+          (stats.underfilled ? ' · 未填满预算' : '')));
+        if (routeResult.primary) section.append(element('div', 'route-meta', '原始 ' +
+          stats.primary_returned_count + ' + lexical 补齐 ' + stats.backfill_count));
+      }
+      const supplementation = mapping(routeResult.supplementation);
+      if (supplementation.attempted) section.append(element('div', 'route-meta',
+        'Lexical 补齐为近似结果，未验证原脚本关系' +
+        (supplementation.error ? ' · ' + String(supplementation.error) : '')));
       if (routeResult.error) section.append(element('div', 'error', routeResult.error));
+      appendRuntime(section, routeResult, routeName);
       section.append(element('div', 'block-title', 'Query answer metrics'));
       renderMetrics(section, metrics);
+      renderAtK(section, metrics, 'Query answer');
       section.append(element('div', 'block-title', 'Query + trace answer metrics'));
       renderMetrics(section, mapping(metrics.query_plus_trace_answer));
+      renderAtK(section, mapping(metrics.query_plus_trace_answer), 'Query + trace answer');
+      renderPrimary(section, mapping(routeResult.primary));
       section.append(element('div', 'block-title', 'Query answer diff'));
       appendRows(section, Object.keys(metrics).length ? goldDiff(metrics) : rawAnswers(evaluation), '没有标准答案');
       section.append(element('div', 'block-title', 'Trace answer diff'));
@@ -307,6 +364,11 @@ def viewer_page() -> str:
         traceAnswerDiff(mapping(metrics.trace_answer)) : rawTraceAnswers(evaluation), '没有 trace answer');
       section.append(element('div', 'block-title', 'Search hits'));
       appendRows(section, hitRows(routeResult), '没有搜索结果');
+      if (routeResult.script) {
+        const script = element('details');
+        script.append(element('summary', '', 'Script'), element('pre', '', routeResult.script));
+        section.append(script);
+      }
       return section;
     }
 
@@ -337,8 +399,8 @@ def viewer_page() -> str:
       document.getElementById('progress').textContent = '已完成 ' + seen.size + ' 条 query';
     }
 
-    function renderSummary(summary) {
-      const section = document.getElementById('summary');
+    function renderSummary(summary, target) {
+      const section = target || document.getElementById('summary');
       section.style.display = 'block';
       section.replaceChildren(element('h2', '', '评测完成'));
       const routeSummary = mapping(summary.routes || summary);
@@ -357,6 +419,15 @@ def viewer_page() -> str:
           ' · trace coverage (' + String(traceCoverage.traces || 0) + ' traces) file/function recall ' +
           metric(traceCoverage.file_recall) + '/' + metric(traceCoverage.function_recall) +
           ' · class recall ' + metric(traceCoverage.class_recall)));
+        renderAtK(section, data, route + ' query answer');
+        renderAtK(section, augmented, route + ' query + trace answer');
+        const stats = mapping(data.retrieval_stats);
+        if (Object.keys(stats).length) section.append(element('div', 'route-meta',
+          '有效统计 ' + stats.queries + ' queries · 平均返回 ' + metric(stats.mean_returned_count) +
+          ' · 原始 ' + metric(stats.mean_primary_returned_count) + ' + lexical ' + metric(stats.mean_backfill_count) +
+          ' · 不同文件 ' + metric(stats.mean_unique_file_count) + ' · 预算使用率 ' + metric(stats.mean_fill_ratio) +
+          ' · 未填满 ' + stats.underfilled_queries + ' queries'));
+        renderPrimary(section, mapping(data.primary));
       });
       sequence(summary.trace_coverage).forEach(trace => {
         const title = 'Trace ' + String(trace.trajectory_id || '') + ' · ' +
@@ -387,6 +458,7 @@ def viewer_page() -> str:
       if (snapshot.summary) renderSummary(snapshot.summary);
     }
 
+    if (__CONNECT__) {
     const connection = document.getElementById('connection');
     const stream = new EventSource('/events');
     stream.addEventListener('open', () => { connection.textContent = '实时连接'; });
@@ -395,9 +467,13 @@ def viewer_page() -> str:
     stream.addEventListener('summary', event => renderSummary(JSON.parse(event.data)));
     stream.addEventListener('close', () => { connection.textContent = '评测进程已结束'; stream.close(); });
     stream.addEventListener('error', () => { connection.textContent = '等待连接'; });
+    }
   </script>
 </body>
 </html>"""
+    return page.replace("__RUNTIME_SCRIPT__", runtime_script()).replace(
+        "__CONNECT__", str(connect).lower()
+    )
 
 
 class _ViewerServer(ThreadingHTTPServer):
@@ -406,8 +482,12 @@ class _ViewerServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def _handler_for(store: LiveResultStore) -> type[BaseHTTPRequestHandler]:
-    page = viewer_page().encode("utf-8")
+def _handler_for(
+    store: LiveResultStore,
+    *,
+    page: str | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    page = (viewer_page() if page is None else page).encode("utf-8")
 
     class ViewerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -500,10 +580,11 @@ class LiveEvaluationViewer:
         *,
         port: int = 8765,
         meta: Mapping[str, object] | None = None,
+        page: str | None = None,
     ) -> LiveEvaluationViewer:
         """Bind loopback, start the daemon accept thread, and return its owner."""
         store = LiveResultStore(meta)
-        server = _ViewerServer((cls.HOST, port), _handler_for(store))
+        server = _ViewerServer((cls.HOST, port), _handler_for(store, page=page))
         thread = threading.Thread(
             target=server.serve_forever,
             name="codesense-live-evaluation-viewer",

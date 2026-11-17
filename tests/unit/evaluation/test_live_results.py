@@ -4,13 +4,58 @@ from __future__ import annotations
 
 import http.client
 import json
+import shutil
+import subprocess
 from queue import Empty
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import pytest
 
-from evaluation.live_results import LiveEvaluationViewer, LiveResultStore, viewer_page
+from evaluation.viewer.live import LiveEvaluationViewer, LiveResultStore, viewer_page
+
+
+def test_page_executes_budget_primary_and_ranked_rendering() -> None:
+    """Execute the real page script against a small DOM sink, not source assertions."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is needed for the dependency-free DOM fixture")
+    script = viewer_page().split("<script>", 1)[1].split("</script>", 1)[0]
+    harness = """
+const vm = require('node:vm');
+const fs = require('node:fs');
+class Node {
+  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.textContent = ''; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+}
+const roots = {};
+global.document = {createElement: tag => new Node(tag),
+  getElementById: id => roots[id] ||= new Node(id)};
+global.EventSource = class {addEventListener() {} close() {}};
+vm.runInThisContext(fs.readFileSync(0, 'utf8'));
+const at_k = {'5': {file_recall:.5, function_recall:null, class_recall:null, mrr:.5}};
+applySnapshot({meta:{routes:['codegen']},records:[{key:'1',evaluation:{query:'test',routes:{codegen:{
+  hits:[{rank:1,file:'A.java',name:'run',source:'lexical_backfill',label:'gold_hit'}],
+  metrics:{at_k, query_plus_trace_answer:{at_k}},
+  retrieval_stats:{returned_count:3,requested_limit:5,unique_file_count:2,
+    primary_returned_count:1,backfill_count:2},
+  primary:{hits:[],metrics:{at_k}}
+}}}}]});
+renderRoute({}, 'legacy', {hits:[]});
+console.log(JSON.stringify(roots));
+"""
+    result = subprocess.run(
+        [node, "-e", harness], input=script, text=True, capture_output=True, check=True
+    )
+    rendered = result.stdout
+    assert "返回 3 / 请求 5" in rendered
+    assert "原始 1 + lexical 补齐 2" in rendered
+    assert "K 按代码元素计数" in rendered
+    assert "补齐前 primary" in rendered
+    assert "lexical_backfill" in rendered
+    assert '"className":"row matched"' in rendered
+    assert '"tag":"details"' in rendered
 
 
 def test_store_snapshots_records_and_streams_later_queries() -> None:

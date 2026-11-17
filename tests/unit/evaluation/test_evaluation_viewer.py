@@ -32,7 +32,7 @@ def _write_report(
 
 
 def test_current_report_keeps_query_results_and_route_order(tmp_path: Path) -> None:
-    from evaluation.evaluation_viewer import read_evaluation_report
+    from evaluation.viewer.reports import read_evaluation_report
 
     path = tmp_path / "codesense-evaluation-920.json"
     evaluation = {
@@ -53,7 +53,7 @@ def test_current_report_keeps_query_results_and_route_order(tmp_path: Path) -> N
 
 
 def test_current_report_keeps_trace_coverage_for_the_final_summary(tmp_path: Path) -> None:
-    from evaluation.evaluation_viewer import read_evaluation_report
+    from evaluation.viewer.reports import read_evaluation_report
 
     path = tmp_path / "codesense-evaluation.json"
     coverage = [
@@ -69,8 +69,31 @@ def test_current_report_keeps_trace_coverage_for_the_final_summary(tmp_path: Pat
     assert snapshot["summary"]["trace_coverage"] == coverage
 
 
+def test_offline_meta_preserves_optional_budget_fields(tmp_path: Path) -> None:
+    from evaluation.viewer.reports import read_evaluation_report
+
+    report = tmp_path / "report.json"
+    report.write_text(
+        json.dumps(
+            {
+                "cases": [],
+                "config": {
+                    "routes": ["codegen"],
+                    "search_limit": 20,
+                    "metric_cutoffs": [1, 5, 10, 20],
+                    "codegen_candidate_limit": 20,
+                },
+            }
+        )
+    )
+    meta = read_evaluation_report(report)["meta"]
+    assert meta["search_limit"] == 20
+    assert meta["metric_cutoffs"] == [1, 5, 10, 20]
+    assert meta["codegen_candidate_limit"] == 20
+
+
 def test_legacy_report_expands_each_search_into_its_own_card(tmp_path: Path) -> None:
-    from evaluation.evaluation_viewer import read_evaluation_report
+    from evaluation.viewer.reports import read_evaluation_report
 
     path = tmp_path / "codesense-evaluation-920.json"
     searches = [
@@ -118,7 +141,7 @@ def test_legacy_report_expands_each_search_into_its_own_card(tmp_path: Path) -> 
 
 
 def test_offline_viewer_serves_report_through_existing_page(tmp_path: Path) -> None:
-    from evaluation.evaluation_viewer import start_evaluation_viewer
+    from evaluation.viewer.reports import start_evaluation_viewer
 
     path = tmp_path / "codesense-evaluation-920.json"
     _write_report(path, [{"repo": "example/repo", "evaluation": {"query": "find files"}}])
@@ -139,7 +162,7 @@ def test_offline_viewer_serves_report_through_existing_page(tmp_path: Path) -> N
 
 
 def test_invalid_report_is_rejected_before_opening_the_viewer(tmp_path: Path) -> None:
-    from evaluation.evaluation_viewer import read_evaluation_report
+    from evaluation.viewer.reports import read_evaluation_report
 
     path = tmp_path / "codesense-evaluation-920.json"
     path.write_text('{"cases": {}}', encoding="utf-8")
