@@ -22,6 +22,7 @@ cannot inspect or re-run with one line changed is not much use in research.
 from __future__ import annotations
 
 import logging
+import posixpath
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
@@ -29,6 +30,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial, wraps
 from typing import Any
 
+from codesense.llm.codegen import CODEGEN_CANDIDATE_LIMIT
 from codesense.ql.compile.spec import normalise_target
 from codesense.ql.context import EvalContext
 from codesense.ql.frag import Evidence, Frag, UnitHit, Verdict
@@ -40,6 +42,7 @@ from codesense.ql.satisfiers import AnnotationSatisfier, LexicalSatisfier, Modif
 from codesense.ql.unit import QueryUnit, Term
 
 __all__ = [
+    "CodegenSupplementation",
     "Hit",
     "IntentFallbackPolicy",
     "ROUTES",
@@ -269,6 +272,16 @@ class Hit:
         return f"{self.rank:>3}. {self.kind:<11} {self.name:<38} {where:<52} {self.score:.3f}"
 
 
+@dataclass(frozen=True, slots=True)
+class CodegenSupplementation:
+    """Keep original codegen hits and distinguish optional lexical additions."""
+
+    primary_hits: tuple[Hit, ...]
+    attempted: bool
+    supplemented_symbol_ids: tuple[int, ...] = ()
+    error: str | None = None
+
+
 @dataclass
 class SearchResult:
     """Results plus the requested route's artifact and diagnostics.
@@ -284,6 +297,7 @@ class SearchResult:
     notes: list[str] = field(default_factory=list)
     target: tuple[str, ...] = ()
     elapsed: float = 0.0
+    supplementation: CodegenSupplementation | None = None
 
     def __len__(self) -> int:
         return len(self.hits)
@@ -313,7 +327,7 @@ def search(
     vocabulary: Sequence[tuple[str, int]] = (),
     llm: Any = None,
     route: str = "codegen",
-    limit: int = 30,
+    limit: int = 20,
     judge: bool = False,
     intent_fallback: IntentFallbackPolicy = DEFAULT_INTENT_FALLBACK,
     target: str | Sequence[str] | None = None,
@@ -341,6 +355,12 @@ def search(
     """
     if route not in ROUTES:
         raise ValueError(f"route must be one of {ROUTES}, got {route!r}")
+    if route == "codegen" and (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or not 0 <= limit <= CODEGEN_CANDIDATE_LIMIT
+    ):
+        raise ValueError(f"codegen limit must be an integer from 0 to {CODEGEN_CANDIDATE_LIMIT}")
     if max_codegen_repairs < 0:
         raise ValueError("max_codegen_repairs must be non-negative")
     started = time.perf_counter()
@@ -537,6 +557,20 @@ def search(
         ]
 
     hits = _rank(frag, limit)
+    supplementation = None
+    if route == "codegen":
+        hits, supplementation, backfill_notes = _backfill_codegen(
+            hits,
+            query,
+            ctx,
+            project=project,
+            vocabulary=vocabulary,
+            target=effective_target,
+            limit=limit,
+            judge=judge,
+            progress=progress,
+        )
+        notes = [*notes, *backfill_notes]
     elapsed = time.perf_counter() - started
     _notify(progress, "search.done", route=route, hits=len(hits), elapsed=elapsed)
     return SearchResult(
@@ -547,7 +581,98 @@ def search(
         notes=notes,
         target=effective_target,
         elapsed=elapsed,
+        supplementation=supplementation,
     )
+
+
+def _backfill_codegen(
+    primary_hits: Sequence[Hit],
+    query: str,
+    ctx: EvalContext,
+    *,
+    project: str,
+    vocabulary: Sequence[tuple[str, int]],
+    target: tuple[str, ...],
+    limit: int,
+    judge: bool,
+    progress: Progress | None,
+) -> tuple[list[Hit], CodegenSupplementation, list[str]]:
+    """Append one lexical batch without rerunning or replacing primary results."""
+    primary = tuple(primary_hits)
+    missing = limit - len(primary)
+    if missing <= 0:
+        return list(primary), CodegenSupplementation(primary, attempted=False), []
+    _notify(progress, "codegen.backfill.start", primary=len(primary), missing=missing)
+    try:
+        lexical, _, _, _ = _lexical(
+            query,
+            ctx,
+            project,
+            vocabulary,
+            None,
+            target,
+            True,
+            False,
+            limit,
+            progress,
+        )
+        lexical = _enforce_target(lexical, ctx, target, progress=progress)
+        seen_ids = {hit.symbol_id for hit in primary}
+        seen_files = {
+            posixpath.normpath(hit.file.replace("\\", "/")) for hit in primary if hit.kind == "file"
+        }
+        additions: list[Hit] = []
+        # Rank the complete lexical pool once; duplicates must not consume slots.
+        for hit in _rank(lexical, len(lexical)):
+            file_key = posixpath.normpath(hit.file.replace("\\", "/"))
+            if hit.symbol_id in seen_ids or (hit.kind == "file" and file_key in seen_files):
+                continue
+            seen_ids.add(hit.symbol_id)
+            if hit.kind == "file":
+                seen_files.add(file_key)
+            additions.append(hit)
+            if len(additions) >= missing:
+                break
+        if judge and additions:
+            if isinstance(ctx.judge, NullJudge):
+                _notify(
+                    progress, "codegen.backfill.judge.skip", reason="no semantic judge configured"
+                )
+            else:
+                # Only this new batch is judged. Preserve lexical scores/order and
+                # never refill slots rejected by intent (no paid retry loop).
+                candidates = lexical.induced(hit.symbol_id for hit in additions)
+                accepted = intent(
+                    candidates,
+                    query,
+                    ctx,
+                    max_items=missing,
+                    batch_size=len(additions),
+                )
+                additions = [hit for hit in additions if hit.symbol_id in accepted.nodes]
+        hits = [replace(hit, rank=rank) for rank, hit in enumerate((*primary, *additions), 1)]
+        state = CodegenSupplementation(
+            primary,
+            attempted=True,
+            supplemented_symbol_ids=tuple(hit.symbol_id for hit in additions),
+        )
+        _notify(progress, "codegen.backfill.done", added=len(additions), actual=len(hits))
+        return (
+            hits,
+            state,
+            [
+                f"lexical backfill added {len(additions)} candidates; "
+                "original script relations not verified"
+            ],
+        )
+    except Exception as exc:  # noqa: BLE001 -- optional backfill must retain primary
+        error = f"{type(exc).__name__}: {exc}"
+        _notify(progress, "codegen.backfill.failed", reason=error)
+        return (
+            list(primary),
+            CodegenSupplementation(primary, attempted=True, error=error),
+            [f"lexical backfill failed ({error}); retained primary codegen results"],
+        )
 
 
 def _write_progress(stage: str, **fields: object) -> None:
@@ -908,7 +1033,7 @@ def _codegen(
         elapsed=time.perf_counter() - executed_started,
     )
     return (
-        answer,
+        top(answer, CODEGEN_CANDIDATE_LIMIT),
         source,
         [
             f"{source.count(chr(10)) + 1}-line generated script; codegen attempts={attempts}",

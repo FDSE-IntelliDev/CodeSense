@@ -119,9 +119,10 @@ def test_codegen_reference_query_returns_only_the_referencing_file(
     result = project.search(QUERY, route="codegen", target="file")
 
     assert result.route == "codegen"
-    assert [hit.file for hit in result.hits] == ["Controller.java"]
+    assert [hit.file for hit in result.supplementation.primary_hits] == ["Controller.java"]
+    assert [hit.file for hit in result.hits] == ["Controller.java", "PageRequest.java"]
     assert all(hit.kind == "file" for hit in result.hits)
-    assert "PageRequest.java" not in {hit.file for hit in result.hits}
+    assert result.supplementation.supplemented_symbol_ids == (result.hits[1].symbol_id,)
 
 
 def test_codegen_import_query_returns_only_the_importing_file(
@@ -134,9 +135,10 @@ def test_codegen_import_query_returns_only_the_importing_file(
     result = project.search(QUERY, route="codegen", target="file")
 
     assert result.route == "codegen"
-    assert [hit.file for hit in result.hits] == ["Controller.java"]
+    assert [hit.file for hit in result.supplementation.primary_hits] == ["Controller.java"]
+    assert [hit.file for hit in result.hits] == ["Controller.java", "PageRequest.java"]
     assert all(hit.kind == "file" for hit in result.hits)
-    assert "PageRequest.java" not in {hit.file for hit in result.hits}
+    assert result.supplementation.supplemented_symbol_ids == (result.hits[1].symbol_id,)
 
 
 def test_planned_reference_query_returns_the_relational_file_target(

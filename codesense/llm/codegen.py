@@ -23,6 +23,9 @@ from codesense.llm.config import LlmConfig
 
 __all__ = ["OPERATOR_SPEC", "PROMPT", "ScriptGenerator"]
 
+# A stable model-side pool, independent of the caller's final result limit.
+CODEGEN_CANDIDATE_LIMIT = 20
+
 OPERATOR_SPEC = """\
 Available operators. Every operator returns a Frag, a code subgraph with evidence.
 
@@ -96,6 +99,9 @@ Search strategy and constraints:
 
 Output the script only, with no explanation. The script must:
 - assign its result to a variable named `answer`
+- Return the top {candidate_limit} candidate code elements; if fewer candidates
+  remain, return all available candidates. Finish with
+  `answer = top(candidates, {candidate_limit})`; do not guess a smaller final budget.
 - use `ctx` and the operators listed above directly (**write no imports**)
 - use comments to say **why the steps are ordered this way**, not what the
   operators do
@@ -152,6 +158,7 @@ class ScriptGenerator:
             symbols=f"{symbols:,}",
             edges=f"{edges:,}",
             judging="enabled" if judge_enabled else "disabled",
+            candidate_limit=CODEGEN_CANDIDATE_LIMIT,
         )
         content = self._ask(prompt)
         return _script_from_content(content)
@@ -175,6 +182,7 @@ class ScriptGenerator:
             symbols=f"{symbols:,}",
             edges=f"{edges:,}",
             judging="enabled" if judge_enabled else "disabled",
+            candidate_limit=CODEGEN_CANDIDATE_LIMIT,
         )
         content = self._ask(
             REPAIR_PROMPT.format(

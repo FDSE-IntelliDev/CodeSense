@@ -17,6 +17,18 @@ from codesense.ql.store import (
 from codesense.search import _namespace
 
 
+def test_codegen_generation_and_repair_always_request_top_twenty(monkeypatch) -> None:
+    prompts = []
+    monkeypatch.setattr(ScriptGenerator, "_ask", lambda self, prompt: prompts.append(prompt))
+    generator = ScriptGenerator(LlmConfig(api_key="test"))
+    generator.generate("alloc", "demo", symbols=30, edges=0)
+    generator.repair("alloc", "demo", "bad", "missing ctx", symbols=30, edges=0)
+    for prompt in prompts:
+        assert "Return the top 20 candidate code elements" in prompt
+        assert "answer = top(candidates, 20)" in prompt
+    assert "missing ctx" in prompts[1]
+
+
 def test_codegen_prompt_documents_project_and_reference_edges() -> None:
     for term in ("project", "references", "imports", "in_file"):
         assert term in OPERATOR_SPEC

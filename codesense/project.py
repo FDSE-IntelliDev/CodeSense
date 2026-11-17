@@ -243,7 +243,7 @@ class Project:
         query: str,
         *,
         route: str = "codegen",
-        limit: int = 30,
+        limit: int = 20,
         target: str | Sequence[str] | None = None,
         trace: bool = True,
         **kwargs: Any,

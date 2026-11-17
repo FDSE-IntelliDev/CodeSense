@@ -155,6 +155,139 @@ def make_searchable_index() -> Index:
     return index
 
 
+def test_public_search_defaults_to_twenty() -> None:
+    from codesense import Project
+
+    project = Project(make_searchable_index())
+    assert len(project.search("unrelated", route="lexical", trace=False)) == 20
+    assert len(search("unrelated", project.context, route="lexical", trace=False)) == 20
+
+
+@pytest.mark.parametrize("limit", [21, -1, True, 1.5, "1", None])
+def test_codegen_rejects_invalid_limit_before_llm(ctx, limit) -> None:
+    with pytest.raises(ValueError, match="20"):
+        search("alloc", ctx, route="codegen", limit=limit, llm=Exploding(), trace=False)
+
+
+def test_codegen_runtime_caps_candidates_at_twenty(ctx, monkeypatch) -> None:
+    from codesense.search import _codegen
+
+    source = (
+        'answer = eval_unit(QueryUnit("q", satisfiers='
+        '(LexicalSatisfier(terms=(Term("unrelated"),)),)), ctx)'
+    )
+    monkeypatch.setattr("codesense.llm.ScriptGenerator.generate", lambda *a, **k: source)
+    frag, _, _, _ = _codegen("unrelated", ctx, "", (), object(), None, False, False, 7, None)
+    assert len(frag) == 20
+    assert len(search("unrelated", ctx, llm=object(), limit=7, trace=False)) == 7
+    assert not search("unrelated", ctx, llm=object(), limit=0, trace=False).hits
+
+
+@pytest.mark.parametrize("lexical_count,expected", [(10, 10), (8, 8), (6, 6)])
+def test_codegen_backfill_preserves_primary_and_appends_lexical(
+    monkeypatch, lexical_count, expected
+) -> None:
+    ctx = make_file_target_context(())
+    module = importlib.import_module("codesense.search")
+    primary = scored_frag(ctx, [0.1] * 6)
+    lexical = scored_frag(ctx, [1.0] * lexical_count)
+    calls = []
+    monkeypatch.setattr(module, "_codegen", lambda *a, **k: (primary, "original", [], ()))
+
+    def retrieve(*args):
+        calls.append(args)
+        return lexical, "lexical script", [], ()
+
+    monkeypatch.setattr(module, "_lexical", retrieve)
+    result = search("allocate", ctx, llm=object(), limit=10, target="method", trace=False)
+    assert [h.symbol_id for h in result] == list(range(1, expected + 1))
+    assert [h.rank for h in result] == list(range(1, expected + 1))
+    assert result.hits[0].score == 0.1
+    assert result.script == "original"
+    assert result.route == "codegen"
+    assert len(calls) == 1 and calls[0][5] == ("method", "constructor")
+    assert len(result.supplementation.primary_hits) == 6
+    assert result.supplementation.supplemented_symbol_ids == tuple(range(7, expected + 1))
+
+
+def test_codegen_backfill_judges_only_new_candidates_once(monkeypatch) -> None:
+    class RejectTwo(CountingJudge):
+        def judge(self, concept, items):
+            verdicts = super().judge(concept, items)
+            return {
+                sid: replace(v, label="no" if sid in {7, 8} else "yes")
+                for sid, v in verdicts.items()
+            }
+
+    judge = RejectTwo()
+    ctx = replace(make_file_target_context(()), judge=judge)
+    module = importlib.import_module("codesense.search")
+    monkeypatch.setattr(
+        module, "_codegen", lambda *a, **k: (scored_frag(ctx, [0.1] * 6), "original", [], ())
+    )
+    monkeypatch.setattr(
+        module, "_lexical", lambda *a, **k: (scored_frag(ctx, [1.0] * 20), "", [], ())
+    )
+    result = search("allocate", ctx, llm=object(), limit=10, judge=True, trace=False)
+    assert [h.symbol_id for h in result] == [1, 2, 3, 4, 5, 6, 9, 10]
+    assert sorted(i.symbol_id for i in judge.items) == [7, 8, 9, 10]
+    assert judge.concepts == ["allocate"]
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_codegen_backfill_failure_retains_primary_and_full_result_skips(monkeypatch, full) -> None:
+    ctx = make_file_target_context(())
+    module = importlib.import_module("codesense.search")
+    monkeypatch.setattr(
+        module,
+        "_codegen",
+        lambda *a, **k: (scored_frag(ctx, [0.1] * (10 if full else 6)), "original", [], ()),
+    )
+    calls = []
+
+    def fail(*args):
+        calls.append(args)
+        raise RuntimeError("lexical failed")
+
+    monkeypatch.setattr(module, "_lexical", fail)
+    result = search("allocate", ctx, llm=object(), limit=10, trace=False)
+    assert len(result) == (10 if full else 6)
+    assert result.route == "codegen" and result.script == "original"
+    assert len(calls) == (0 if full else 1)
+    assert result.supplementation.attempted is (not full)
+    assert result.supplementation.error == (None if full else "RuntimeError: lexical failed")
+
+
+def test_codegen_backfill_deduplicates_files_but_keeps_members(ctx, monkeypatch) -> None:
+    from codesense.search import _backfill_codegen
+
+    file = ctx.symbols.get(3)
+    duplicate = replace(file, symbol_id=40, file="./a\\Pooled.java")
+    other = replace(file, symbol_id=41, file="Other.java")
+    lexical = Frag(nodes={3: file, 40: duplicate, 41: other, 2: ctx.symbols.get(2)})
+    module = importlib.import_module("codesense.search")
+    monkeypatch.setattr(module, "_lexical", lambda *a: (lexical, "", [], ()))
+    primary = [Hit(1, 3, file.name, "file", file.file, 1, 0.1)]
+    hits, state, _ = _backfill_codegen(
+        primary,
+        "alloc",
+        ctx,
+        project="",
+        vocabulary=(),
+        target=("file", "method"),
+        limit=4,
+        judge=False,
+        progress=None,
+    )
+    assert [hit.symbol_id for hit in hits] == [3, 2, 41]
+    assert state.supplemented_symbol_ids == (2, 41)
+
+
+def test_codegen_route_fallback_is_not_counted_as_backfill(ctx) -> None:
+    result = search("alloc", ctx, llm=Exploding(), trace=False)
+    assert result.route == "lexical" and result.supplementation is None
+
+
 def make_file_target_context(owners: Sequence[int]):  # type: ignore[no-untyped-def]
     """Build a realistic large declaration population with controlled file aggregation."""
     declaration_count = 1000
@@ -546,13 +679,13 @@ class TestIntentFallback:
         search_module = importlib.import_module("codesense.search")
         monkeypatch.setattr(
             search_module,
-            "_codegen",
+            "_planned",
             lambda *args, **kwargs: (frag, "", [], ()),
         )
         return search(
             "find allocation implementations",
             ctx,
-            route="codegen",
+            route="planned",
             llm=object(),
             judge=True,
             limit=limit,
@@ -621,10 +754,10 @@ class TestIntentFallback:
             route="codegen",
             llm=object(),
             judge=True,
-            limit=21,
+            limit=20,
         )
 
-        assert len(result.hits) == 21
+        assert len(result.hits) == 20
         assert len(judge.items) == 21
 
     def test_rejects_an_unknown_route(self, ctx) -> None:  # type: ignore[no-untyped-def]
@@ -1010,7 +1143,8 @@ class TestResultTarget:
         result = search("alloc", ctx, route="codegen", llm=object())
 
         assert result.target == ()
-        assert not result.hits
+        assert all(hit.kind != "file" for hit in result.hits)
+        assert result.supplementation.primary_hits == ()
 
     def test_fallback_preserves_file_target(self, ctx) -> None:  # type: ignore[no-untyped-def]
         result = search("find files containing alloc", ctx, route="codegen", llm=Exploding())
