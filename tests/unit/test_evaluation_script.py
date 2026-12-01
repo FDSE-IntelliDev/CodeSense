@@ -717,6 +717,10 @@ def test_evaluate_query_runs_every_route_and_keeps_ranked_hits() -> None:
             "line": 12,
             "score": 0.9,
             "why": "send@name",
+            "container": "",
+            "qualified_name": "",
+            "language": "",
+            "parse_status": "complete",
             "label": "gold_hit",
         }
     ]

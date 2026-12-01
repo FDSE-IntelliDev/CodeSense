@@ -13,7 +13,7 @@ from types import MappingProxyType
 
 from codesense.ql.context import EvalContext
 from codesense.ql.frag import Frag
-from codesense.ql.operators import reach
+from codesense.ql.operators import project, reach
 
 __all__ = [
     "EndpointStratum",
@@ -21,6 +21,7 @@ __all__ = [
     "logical_destinations",
     "relation_destinations",
     "relation_endpoint_strata",
+    "resolve_result_endpoint",
 ]
 
 _LEGACY_EDGE_KINDS = frozenset(("calls", "contains"))
@@ -76,6 +77,7 @@ def relation_endpoint_strata(
             strata.append(
                 EndpointStratum(kind, src_files, dst, files, declarations, declaration_targets)
             )
+            strata.append(EndpointStratum(kind, src_files, dst_files, files, files, file_targets))
         elif kind == "in_file":
             strata.append(EndpointStratum(kind, src, dst_files, declarations, files, file_targets))
         elif kind == "references":
@@ -100,6 +102,8 @@ def relation_endpoint_strata(
                         declarations,
                         declaration_targets,
                     ),
+                    EndpointStratum(kind, src, dst_files, declarations, files, file_targets),
+                    EndpointStratum(kind, src_files, dst_files, files, files, file_targets),
                 )
             )
         else:
@@ -116,6 +120,23 @@ def relation_endpoint_strata(
                 )
             )
     return tuple(strata)
+
+
+def resolve_result_endpoint(
+    anchor: Frag, ctx: EvalContext, *, result_side: str, edge: Sequence[str]
+) -> Frag:
+    """Project each edge kind separately so import ownership cannot widen other kinds."""
+    if result_side not in {"source", "target"}:
+        raise ValueError("result_side must be source or target")
+    direction = "backward" if result_side == "source" else "forward"
+    result = Frag()
+    for kind in dict.fromkeys(edge):
+        physical = anchor
+        if kind == "imports":
+            owners = project(anchor, ctx, edge="in_file", kind="file", include_self=True)
+            physical = anchor | owners if result_side == "source" else owners
+        result = result | project(physical, ctx, edge=kind, direction=direction)
+    return result
 
 
 def logical_destinations(stratum: EndpointStratum, physical_ids: Iterable[int]) -> set[int]:

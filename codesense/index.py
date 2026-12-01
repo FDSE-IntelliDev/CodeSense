@@ -25,7 +25,7 @@ from typing import Any
 
 from codesense.ql.context import EvalContext
 from codesense.ql.fields import IndexField
-from codesense.ql.frag import Edge, Element
+from codesense.ql.frag import Edge, Element, ParseDiagnostic
 from codesense.ql.store import (
     Expansion,
     InMemoryEdgeStore,
@@ -69,6 +69,7 @@ class IndexMeta:
     #: relations enter the expansion table at query time and depend on it.
     language: str = "java"
     format_version: int = FORMAT_VERSION
+    parser_versions: tuple[tuple[str, str], ...] = ()
 
     def describe(self) -> str:
         """One line, for the header of a generated script."""
@@ -105,6 +106,7 @@ class Index:
             )
         expansion_file = path / _EXPANSION_FILE
         expansion = _read_expansion(expansion_file) if expansion_file.is_file() else {}
+        raw["parser_versions"] = tuple(tuple(pair) for pair in raw.get("parser_versions", ()))
         return cls(
             meta=IndexMeta(**raw),
             payload=json.loads((path / _INDEX_FILE).read_text(encoding="utf-8")),
@@ -143,6 +145,9 @@ class Index:
                 doc=s.get("doc", ""),
                 language=s.get("language", "java"),
                 modifiers=frozenset(s.get("modifiers", ())),
+                qualified_name=s.get("qualified_name", ""),
+                parse_status=s.get("parse_status", "complete"),
+                definition_line=s.get("definition_line", 0),
             )
             for s in self.payload["symbols"]
         ]
@@ -160,7 +165,12 @@ class Index:
             "declaration_count",
             sum(row["kind"] != "file" for row in self.payload["symbols"]),
         )
-        language = _language_of(self.meta.language)
+        languages = tuple(
+            sorted({name.strip() for name in self.meta.language.split(",") if name.strip()})
+        )
+        adapters = tuple(
+            adapter for name in languages if (adapter := _language_of(name)) is not None
+        )
         postings = {
             term: [Posting(p["symbol_id"], IndexField(p["field"]), p["tf"]) for p in entries]
             for term, entries in self.payload["postings"].items()
@@ -168,7 +178,7 @@ class Index:
         base: dict[str, Any] = {
             "symbols": InMemorySymbolStore(elements),
             "postings": InMemoryPostingIndex(postings, total_symbols=declaration_count),
-            "expansion": build_expansion_table(lexical=self.expansion or None, language=language),
+            "expansion": build_expansion_table(lexical=self.expansion or None, languages=adapters),
             "edges": InMemoryEdgeStore(
                 Edge(
                     source_id=e["source_id"],
@@ -181,6 +191,12 @@ class Index:
                 for e in self.payload.get("edges", ())
             ),
             "declaration_count": declaration_count,
+            "languages": languages,
+            "parse_diagnostics": tuple(
+                ParseDiagnostic(file, item["code"], tuple(item["span"]), item.get("message", ""))
+                for file, diagnostics in sorted(self.payload.get("scan_diagnostics", {}).items())
+                for item in diagnostics.get("items", ())
+            ),
         }
         base.update(overrides)
         return EvalContext(**base)

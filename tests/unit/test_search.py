@@ -432,7 +432,7 @@ def test_understand_query_shares_bounded_vocabulary_and_record(monkeypatch, rout
 
 def test_understand_query_records_unusable_output(monkeypatch):
     module = importlib.import_module("codesense.search")
-    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", lambda *args: None)
+    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", lambda *args, **kwargs: None)
     result, record = module._understand_query(
         "q",
         "",
@@ -455,7 +455,8 @@ def ctx():  # type: ignore[no-untyped-def]
 def codegen_route(request, monkeypatch):
     if request.param == "ultra-codegen":
         monkeypatch.setattr(
-            "codesense.llm.QueryUnderstanding.understand", lambda *args: planned_understanding()
+            "codesense.llm.QueryUnderstanding.understand",
+            lambda *args, **kwargs: planned_understanding(),
         )
     return request.param
 
@@ -481,7 +482,7 @@ def test_ultra_identity_context_and_fallback(ctx, monkeypatch, understand_state,
         else 'answer = intent(1 / 0, "criterion", ctx)'
     )
 
-    def understand(*args):
+    def understand(*args, **kwargs):
         calls.append("understand")
         clock[0] += 5
         if understand_state == "raises":
@@ -544,7 +545,9 @@ def test_ultra_target_hint_survives_script_failure_and_caller_override(
         "runtime": 'answer = intent(1 / 0, "criterion", ctx)',
         "empty": 'answer = eval_unit(QueryUnit("none"), ctx)',
     }[failure]
-    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", lambda *a: understood)
+    monkeypatch.setattr(
+        "codesense.llm.QueryUnderstanding.understand", lambda *a, **kwargs: understood
+    )
     monkeypatch.setattr("codesense.llm.ScriptGenerator.generate", lambda *a, **k: source)
     result = search(
         "Find files containing alloc",
@@ -574,7 +577,9 @@ def test_ultra_static_repair_keeps_same_understanding(ctx, monkeypatch):
         assert "ctx" in diagnostic and 'terms=(Term("alloc"),)' in script
         return script[:-1] + ", ctx)"
 
-    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", lambda *a: understood)
+    monkeypatch.setattr(
+        "codesense.llm.QueryUnderstanding.understand", lambda *a, **kwargs: understood
+    )
     monkeypatch.setattr("codesense.llm.ScriptGenerator.generate", generate)
     monkeypatch.setattr("codesense.llm.ScriptGenerator.repair", repair)
     result = search("alloc", ctx, route="ultra-codegen", llm=object(), trace=False)
@@ -588,7 +593,7 @@ def test_project_exposes_ultra_without_changing_plain_codegen(monkeypatch):
 
     calls = []
 
-    def understand(*args):
+    def understand(*args, **kwargs):
         calls.append("understand")
         return planned_understanding()
 
@@ -637,7 +642,7 @@ class TestRouting:
     ) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(),
+            lambda *args, **kwargs: planned_understanding(),
         )
 
         result = search(
@@ -1005,7 +1010,7 @@ class TestIntentFallback:
     ) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(),
+            lambda *args, **kwargs: planned_understanding(),
         )
 
         result = search(
@@ -1024,7 +1029,7 @@ class TestIntentFallback:
     ) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(target=("file",)),
+            lambda *args, **kwargs: planned_understanding(target=("file",)),
         )
 
         result = search(
@@ -1044,7 +1049,7 @@ class TestIntentFallback:
     ) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(),
+            lambda *args, **kwargs: planned_understanding(),
         )
 
         result = search(
@@ -1064,7 +1069,7 @@ class TestIntentFallback:
     ) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(target=("file",)),
+            lambda *args, **kwargs: planned_understanding(target=("file",)),
         )
 
         result = search(
@@ -1085,7 +1090,7 @@ class TestIntentFallback:
     ) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(target=()),
+            lambda *args, **kwargs: planned_understanding(target=()),
         )
 
         result = search(
@@ -1109,7 +1114,7 @@ class TestIntentFallback:
     ) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(target=("file",)),
+            lambda *args, **kwargs: planned_understanding(target=("file",)),
         )
 
         def fail(*args: object, **kwargs: object) -> None:
@@ -1135,7 +1140,7 @@ class TestIntentFallback:
     ) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(target=()),
+            lambda *args, **kwargs: planned_understanding(target=()),
         )
 
         def fail(*args: object, **kwargs: object) -> None:
@@ -1165,7 +1170,7 @@ class TestIntentFallback:
     ) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(target=("file",)),
+            lambda *args, **kwargs: planned_understanding(target=("file",)),
         )
 
         def fail(*args: object, **kwargs: object) -> None:
@@ -1196,7 +1201,7 @@ class TestIntentFallback:
         ctx = make_searchable_index().to_context(judge=judge)
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(
+            lambda *args, **kwargs: planned_understanding(
                 target=("file",), concept="declarations that allocate buffers"
             ),
         )
@@ -1225,7 +1230,7 @@ class TestIntentFallback:
         ctx = make_searchable_index().to_context(judge=judge)
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(
+            lambda *args, **kwargs: planned_understanding(
                 target=("file",), concept="declarations that allocate buffers"
             ),
         )
@@ -1299,13 +1304,14 @@ class TestResultTarget:
 
         result = search("alloc", ctx, route="lexical", target=("function", "file"))
 
-        assert result.target == ("method", "constructor", "file")
+        assert result.target == ("function", "method", "constructor", "file")
         assert {hit.kind for hit in result.hits} == {"method", "file"}
 
     @pytest.mark.parametrize(
         "query",
         [
             "Find Java files containing alloc references",
+            "Find Python files containing alloc references",
             "List source files with alloc",
             "Show files matching alloc",
             "Return a file for alloc",
@@ -1325,6 +1331,7 @@ class TestResultTarget:
         [
             "find methods that write a file using alloc",
             "find methods that write files using alloc",
+            "find methods that process python files using alloc",
             "find methods that return a file using alloc",
             "find methods that list files using alloc",
             "find file-writing methods using alloc",
@@ -1406,7 +1413,7 @@ class TestResultTarget:
         ctx = make_file_target_context(tuple(range(120)))
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(target=("file",)),
+            lambda *args, **kwargs: planned_understanding(target=("file",)),
         )
 
         result = search(
@@ -1427,7 +1434,7 @@ class TestResultTarget:
         ctx = make_file_target_context((0, 0, 1))
         monkeypatch.setattr(
             "codesense.llm.QueryUnderstanding.understand",
-            lambda *args: planned_understanding(target=("file",)),
+            lambda *args, **kwargs: planned_understanding(target=("file",)),
         )
 
         result = search(

@@ -42,10 +42,10 @@ KIND_ALIASES: dict[str, tuple[str, ...]] = {
     "enum": ("enum",),
     "record": ("record",),
     "method": ("method", "constructor"),
-    "function": ("method", "constructor"),
+    "function": ("function", "method", "constructor"),
     "constructor": ("constructor",),
     "field": ("field",),
-    "variable": ("field",),
+    "variable": ("variable", "field"),
     "annotation": ("annotation_type",),
 }
 
@@ -62,11 +62,11 @@ TARGET_ALIASES: dict[str, tuple[str, ...]] = {
     "record": ("record",),
     "annotation": ("annotation_type",),
     "annotation_type": ("annotation_type",),
-    "function": ("method", "constructor"),
+    "function": ("function", "method", "constructor"),
     "method": ("method", "constructor"),
     "constructor": ("constructor",),
     "field": ("field",),
-    "variable": ("field",),
+    "variable": ("variable", "field"),
 }
 
 

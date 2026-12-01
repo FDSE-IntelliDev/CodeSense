@@ -58,6 +58,11 @@ with suppress(ValueError):
     sys.path.remove(str(_ROOT))
 sys.path.insert(0, str(_ROOT))
 
+from codesense.lang import adapter_versions  # noqa: E402
+from evaluation.index_capabilities import (  # noqa: E402
+    index_supports_languages,
+    required_languages_by_key,
+)
 from evaluation.repo_cache import resolve_repo  # noqa: E402
 from evaluation.retrieval_metrics import (  # noqa: E402
     _class_pair_dict as _class_pair_dict,
@@ -180,6 +185,7 @@ def main() -> int:
         start_from=START_FROM,
         start_id=START_ID,
     )
+    language_requirements = required_languages_by_key(records)
     llm = _llm()
     viewer = _start_viewer(
         {
@@ -226,6 +232,7 @@ def main() -> int:
                         Path(INDEXES_DIR).expanduser(),
                         llm,
                         base_commit=base_commit,
+                        required_languages=language_requirements[key],
                     )
                 except Exception as exc:  # noqa: BLE001 -- one repository must not stop the run
                     project_errors[key] = f"{type(exc).__name__}: {exc}"
@@ -370,6 +377,7 @@ def _open_project(
     llm: object,
     *,
     base_commit: str | None = None,
+    required_languages: tuple[str, ...] = (),
 ) -> Project:
     """Reuse one repository index, isolated by commit, building it on first use.
 
@@ -384,7 +392,11 @@ def _open_project(
     index_dir = indexes_dir / name
     if (index_dir / "meta.json").is_file():
         project = Project.open(index_dir, llm=llm)
-        if not base_commit or project.index.meta.commit == base_commit:
+        commit_matches = not base_commit or project.index.meta.commit == base_commit
+        capable = not required_languages or index_supports_languages(
+            project.index.meta, required_languages, adapter_versions(required_languages)
+        )
+        if commit_matches and capable:
             return project
     return Project.build(
         root,
@@ -554,6 +566,10 @@ def _hit_dict(hit: object) -> dict[str, object]:
         "line": getattr(hit, "line", 0),
         "score": getattr(hit, "score", 0.0),
         "why": getattr(hit, "why", ""),
+        "container": getattr(hit, "container", ""),
+        "qualified_name": getattr(hit, "qualified_name", ""),
+        "language": getattr(hit, "language", ""),
+        "parse_status": getattr(hit, "parse_status", "complete"),
     }
 
 

@@ -20,6 +20,7 @@ from codesense.ql.compile.cost import Estimate, estimate_hop, estimate_intent, e
 from codesense.ql.compile.relation_endpoints import (
     is_legacy_relation,
     relation_destinations,
+    resolve_result_endpoint,
 )
 from codesense.ql.context import EvalContext
 from codesense.ql.frag import Frag
@@ -375,6 +376,16 @@ class ResolveResultRelation(Step):
     def apply(self, ctx: EvalContext, state: State) -> None:
         anchor = state.units.get(self.unit, Frag())
         boosted_anchor = anchor.induced(state.boosted)
+        if "imports" in self.edge:
+            state.current = resolve_result_endpoint(
+                anchor, ctx, result_side=self.result_side, edge=self.edge
+            )
+            state.boosted = set(
+                resolve_result_endpoint(
+                    boosted_anchor, ctx, result_side=self.result_side, edge=self.edge
+                ).nodes
+            )
+            return
         state.current = project(
             anchor,
             ctx,

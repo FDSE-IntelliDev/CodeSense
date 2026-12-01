@@ -24,42 +24,77 @@ and run lexical queries.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 from codesense.lang.base import (
     AnnotationUse,
+    BindingFact,
     Declaration,
+    DeclarationKey,
+    FileScanner,
     IndexedDeclaration,
+    IndexedSource,
     Invocation,
     Language,
     LanguageRegistry,
+    ParserUnavailableError,
+    ProjectGraphDeriver,
     ReferenceUse,
     RelationBatch,
     RelationContext,
     RelationDiagnostics,
     RelationFact,
+    ScanDiagnostic,
+    ScanDiagnostics,
     ScanResult,
+    ScopeFact,
+    SourceSpan,
+    UseFact,
 )
 
 __all__ = [
     "AnnotationUse",
+    "BindingFact",
     "Declaration",
+    "DeclarationKey",
+    "FileScanner",
     "IndexedDeclaration",
+    "IndexedSource",
     "Invocation",
     "LANGUAGES",
     "Language",
     "LanguageRegistry",
+    "ParserUnavailableError",
+    "ProjectGraphDeriver",
     "ReferenceUse",
     "RelationBatch",
     "RelationContext",
     "RelationDiagnostics",
     "RelationFact",
+    "ScanDiagnostic",
+    "ScanDiagnostics",
     "ScanResult",
+    "adapter_versions",
+    "ScopeFact",
+    "SourceSpan",
+    "UseFact",
 ]
 
 _log = logging.getLogger(__name__)
 
 #: Every language the build knows about.
 LANGUAGES = LanguageRegistry()
+
+
+def adapter_versions(names: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """Read optional installed adapter capability identities only when requested."""
+    versions = []
+    for name in sorted(set(names)):
+        adapter = LANGUAGES.get(name)
+        version = getattr(adapter, "parser_version", None)
+        if callable(version):
+            versions.append((name, version()))
+    return tuple(versions)
 
 
 def _register_builtins() -> None:
@@ -71,8 +106,9 @@ def _register_builtins() -> None:
     everything else still works.
     """
     from codesense.lang.java import JavaLanguage
+    from codesense.lang.python import PythonLanguage
 
-    for factory in (JavaLanguage,):
+    for factory in (JavaLanguage, PythonLanguage):
         try:
             LANGUAGES.register(factory())
         except Exception:  # noqa: BLE001 -- one broken adapter must not sink the rest

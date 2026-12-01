@@ -43,12 +43,15 @@ def source_files(root, language) -> Iterator:  # type: ignore[no-untyped-def]
     Sorted so symbol ids are reproducible across runs -- an index whose ids
     shuffle between builds cannot be diffed or cached against.
     """
+    accepts_path = getattr(language, "accepts_path", None)
     found = []
     for glob in language.file_globs:
         found.extend(root.rglob(glob))
     for path in sorted(found):
         text = str(path).replace("\\", "/")
-        if not any(part in text for part in language.skip_parts):
+        if any(part in text for part in language.skip_parts):
+            continue
+        if accepts_path is None or accepts_path(path.relative_to(root).as_posix()):
             yield path
 
 

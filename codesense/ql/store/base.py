@@ -92,11 +92,13 @@ class Expansion:
     ``reason`` is not decoration -- it says how much to trust the expansion.
     ``"meta"``, a meta-annotation relation the framework itself declares, is
     a fact and scores 1.0; ``"prefix"`` and ``"ctx"`` are estimates.
+    A language scope restricts the matched symbol's language.
     """
 
     target: str
     score: float
     reason: str = ""
+    target_language: str | None = None
 
 
 class SymbolStore(ABC):

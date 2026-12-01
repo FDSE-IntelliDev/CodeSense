@@ -45,7 +45,14 @@ def ctx() -> EvalContext:
     return EvalContext(
         symbols=InMemorySymbolStore(
             [
-                Element(symbol_id=sid, name=name, kind="method", file="A.java", span=(sid, sid))
+                Element(
+                    symbol_id=sid,
+                    name=name,
+                    kind="method",
+                    file="A.java",
+                    span=(sid, sid),
+                    language="java",
+                )
                 for sid, (name, _, _) in FIXTURE.items()
             ]
         ),

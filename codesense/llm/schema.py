@@ -44,6 +44,7 @@ class TargetKind(str, Enum):
     METHOD = "method"
     CONSTRUCTOR = "constructor"
     FIELD = "field"
+    VARIABLE = "variable"
     ANNOTATION = "annotation"
 
 

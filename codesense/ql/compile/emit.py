@@ -46,7 +46,7 @@ compiled from: {query}
 index: {index}
 """
 from codesense.ql.compile import Intent
-from codesense.ql.compile.relation_endpoints import relation_destinations
+from codesense.ql.compile.relation_endpoints import relation_destinations, resolve_result_endpoint
 from codesense.ql.operators import eval_unit, intent, project, reach, score_of, top
 from codesense.ql.satisfiers import AnnotationSatisfier, LexicalSatisfier, ModifierSatisfier
 from codesense.ql.unit import QueryUnit, Term
@@ -78,6 +78,7 @@ _IMPORTED_NAMES = frozenset(
         "project",
         "reach",
         "relation_destinations",
+        "resolve_result_endpoint",
         "score_of",
         "top",
     )
@@ -226,6 +227,15 @@ def _step_source(step: Step, identifiers: _Identifiers) -> str:
         )
     if isinstance(step, ResolveResultRelation):
         anchor = identifiers.matches[step.unit]
+        if "imports" in step.edge:
+            return (
+                f"frag = resolve_result_endpoint(\n"
+                f"    {anchor}, ctx, result_side={step.result_side!r}, edge={step.edge!r},\n)\n"
+                f"boosted_frag = resolve_result_endpoint(\n"
+                f"    {anchor}.induced(boosted), ctx, result_side={step.result_side!r}, "
+                f"edge={step.edge!r},\n)\n"
+                f"boosted = set(boosted_frag.nodes)"
+            )
         return (
             f"frag = project(\n"
             f'    {anchor}, ctx, edge={step.edge!r}, direction="{step.direction}",\n'

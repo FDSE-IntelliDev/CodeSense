@@ -21,6 +21,7 @@ from codesense.ql.store import (
     InMemorySymbolStore,
     Posting,
 )
+from codesense.ql.term_resolution import TermResolver
 from codesense.ql.unit import QueryUnit, Term
 
 TOTAL = 1718
@@ -224,6 +225,47 @@ class TestAnnotationSatisfier:
         )
         hits = AnnotationSatisfier(names=("@RequestMapping",)).hits("http", ctx)
         assert "meta" in hits[1][0].detail
+
+    def test_framework_expansion_grounds_and_hits_only_the_adapter_language(self) -> None:
+        ctx = make_context(
+            postings={
+                "@GetMapping": [
+                    Posting(1, IndexField.ANNOTATION),
+                    Posting(2, IndexField.ANNOTATION),
+                ],
+            },
+            expansion={"@RequestMapping": [Expansion("@GetMapping", 1.0, "meta", "java")]},
+            elements=[
+                Element(1, "get", "method", "A.java", (1, 2), language="java"),
+                Element(2, "get", "function", "a.py", (1, 2), language="python"),
+            ],
+        )
+        resolver = TermResolver(ctx)
+        assert resolver.surfaces("@RequestMapping") == (
+            Expansion("@GetMapping", 1.0, "meta", "java"),
+        )
+        assert resolver.postings("@RequestMapping") == (Posting(1, IndexField.ANNOTATION),)
+        assert resolver.symbol_ids("@RequestMapping") == frozenset({1})
+        satisfier = AnnotationSatisfier(names=("@RequestMapping",))
+        hits = satisfier.hits("http", ctx)
+
+        assert set(hits) == {1}
+        info = ctx.postings.term_info("@GetMapping")
+        assert info is not None
+        assert hits[1][0].score == pytest.approx(
+            satisfier.weight * ctx.field_weights.weight(IndexField.ANNOTATION) * info.icf_ratio
+        )
+
+    def test_exact_and_scoped_path_do_not_double_count_same_posting(self) -> None:
+        ctx = make_context(
+            postings={"@GetMapping": [Posting(1, IndexField.ANNOTATION)]},
+            expansion={"@GetMapping": [Expansion("@GetMapping", 1.0, "meta", "java")]},
+            elements=[Element(1, "get", "method", "A.java", (1, 2), language="java")],
+        )
+        satisfier = AnnotationSatisfier(names=("@GetMapping",))
+        hits = satisfier.hits("http", ctx)
+
+        assert [hit.detail for hit in hits[1]] == ["@GetMapping"]
 
     def test_the_default_weight_exceeds_the_lexical_one(self) -> None:
         assert AnnotationSatisfier().weight > LexicalSatisfier(terms=()).weight

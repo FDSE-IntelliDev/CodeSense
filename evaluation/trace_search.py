@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 
+from codesense.lang.paths import accepts_python_path
 from evaluation.function_grounding import FunctionGrounder
 from evaluation.models import CodeLocation, ToolCall, TraceCase, TraceEvent, UsageEvidence
 from evaluation.trace_commands import (
@@ -483,11 +484,8 @@ def is_production_source(file: str, language: str) -> bool:
     path = PurePosixPath(file)
     return (
         language.lower() == "python"
-        and path.suffix == ".py"
+        and accepts_python_path(file)
         and not (_IGNORED_DIRS & set(path.parts[:-1]))
-        and not path.name.startswith("test_")
-        and not path.name.endswith("_test.py")
-        and path.name != "test.py"
     )
 
 

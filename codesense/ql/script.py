@@ -124,6 +124,10 @@ ALLOWED_ATTRS = frozenset(
         "doc",
         "modifiers",
         "span",
+        "qualified_name",
+        "parse_status",
+        "definition_line",
+        "language",
     }
 )
 

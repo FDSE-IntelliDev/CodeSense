@@ -25,17 +25,149 @@ from typing import Protocol, runtime_checkable
 
 __all__ = [
     "AnnotationUse",
+    "BindingFact",
     "Declaration",
+    "DeclarationKey",
+    "FileScanner",
     "IndexedDeclaration",
+    "IndexedSource",
     "Invocation",
     "Language",
+    "ParserUnavailableError",
+    "ProjectGraphDeriver",
+    "ReferenceUse",
     "RelationBatch",
     "RelationContext",
     "RelationDiagnostics",
     "RelationFact",
-    "ReferenceUse",
+    "ScanDiagnostic",
+    "ScanDiagnostics",
     "ScanResult",
+    "ScopeFact",
+    "SourceSpan",
+    "UseFact",
 ]
+
+
+class ParserUnavailableError(RuntimeError):
+    """A parser dependency or grammar is unavailable for a language."""
+
+    def __init__(self, language: str, detail: str) -> None:
+        """Retain the affected language and the parser setup failure."""
+        self.language = language
+        self.detail = detail
+        super().__init__(f"{language} parser unavailable: {detail}")
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSpan:
+    """A source range with an inclusive start and exclusive end.
+
+    Both endpoint lines are one-based. Both columns are zero-based UTF-8
+    byte offsets within their respective lines.
+    """
+
+    line: int
+    column: int
+    end_line: int
+    end_column: int
+
+
+@dataclass(frozen=True, slots=True)
+class DeclarationKey:
+    """A lexical name and definition position identify a declaration in one file.
+
+    The definition line is one-based and the column is a zero-based UTF-8
+    byte offset within that line. Pair this key with ``IndexedDeclaration.file``
+    for project-wide identity.
+    """
+
+    lexical_name: str
+    definition_line: int
+    definition_column: int
+
+
+@dataclass(frozen=True, slots=True)
+class ScanDiagnostic:
+    """A source diagnostic with code ``error``, ``missing``, or ``skipped_declaration``."""
+
+    code: str
+    span: SourceSpan
+    message: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ScanDiagnostics:
+    """Source diagnostics and the counts of recovered and skipped declarations."""
+
+    items: tuple[ScanDiagnostic, ...] = ()
+    recovered_declarations: int = 0
+    skipped_declarations: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeFact:
+    """One lexical scope of kind ``module``, ``class``, ``function``, or ``lambda``.
+
+    The lexical owner and definition position identify a scope within a file.
+    The root scope has ID ``module`` and parent ``None``. Other parent IDs
+    describe lexical containment. Name lookup follows language-specific rules.
+    ``deferred=None`` uses the normal kind semantics. Synthetic eager comprehension
+    scopes set False; generator bodies set True. Both retain function-local names.
+    """
+
+    scope_id: str
+    parent_id: str | None
+    kind: str
+    span: SourceSpan
+    deferred: bool | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BindingFact:
+    """A name binding in a file-local scope.
+
+    Kinds are ``declaration``, ``parameter``, ``assignment``, ``deletion``,
+    ``import_module``, ``import_symbol``, ``global``, and ``nonlocal``.
+    An empty ``target`` preserves a binding whose destination is unknown.
+    ``owner`` identifies the associated
+    declaration when present. ``relative_level`` records relative import depth.
+    ``conditional`` marks a binding in a potentially bypassed branch of its
+    scope. ``imported_module`` is the module loaded by the import statement,
+    which can differ from the value named by ``target``. Python parameter
+    bindings use ``parameter_kind`` to distinguish ``positional``, ``vararg``,
+    ``keyword_only``, and ``kwarg`` slots.
+    """
+
+    scope_id: str
+    name: str
+    kind: str
+    target: str
+    span: SourceSpan
+    owner: DeclarationKey | None = None
+    relative_level: int = 0
+    conditional: bool = False
+    imported_module: str = ""
+    parameter_kind: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class UseFact:
+    """A syntactic use with a relation name or ``base`` as its kind.
+
+    The scope is the expression's evaluation environment. Decorators, default
+    values and bases use the enclosing scope, while a function body uses its
+    own scope. The qualifier distinguishes member access from bare name lookup.
+    The owner identifies the associated declaration when present.
+    """
+
+    scope_id: str
+    kind: str
+    name: str
+    span: SourceSpan
+    owner: DeclarationKey | None = None
+    qualifier: str = ""
+    target_kind: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +192,8 @@ class AnnotationUse:
     Java annotations, Python decorators, C# attributes and Rust derives all
     land here. ``target_kind`` records what it is attached to -- the same
     annotation on a method and on a class usually mean different things.
+    ``canonical_name`` is the identity confirmed during scanning and is empty
+    when the adapter leaves the source spelling unresolved.
     """
 
     name: str
@@ -67,6 +201,7 @@ class AnnotationUse:
     target_kind: str = ""
     target_name: str = ""
     line: int = 0
+    canonical_name: str = ""
 
     @property
     def at_name(self) -> str:
@@ -76,7 +211,12 @@ class AnnotationUse:
 
 @dataclass(frozen=True, slots=True)
 class Declaration:
-    """One indexable declaration, in language-neutral terms."""
+    """One indexable declaration, in language-neutral terms.
+
+    The display range may include decorations. ``definition_span`` starts at
+    the definition itself when available. ``parse_status`` is ``complete`` or
+    ``recovered`` for a declaration retained through source error recovery.
+    """
 
     name: str
     kind: str
@@ -112,6 +252,9 @@ class Declaration:
     #: Normalized callable parameter types used by language relation resolvers.
     parameter_types: tuple[str, ...] = ()
 
+    definition_span: SourceSpan | None = None
+    parse_status: str = "complete"
+
 
 @dataclass(frozen=True, slots=True)
 class IndexedDeclaration:
@@ -123,10 +266,25 @@ class IndexedDeclaration:
 
 
 @dataclass(frozen=True, slots=True)
+class IndexedSource:
+    """Scanned file facts paired with the file node and declaration IDs.
+
+    ``file`` is the repository-relative POSIX path. ``symbol_id`` is the ID
+    assigned to the file node, including for files with no declarations.
+    """
+
+    file: str
+    symbol_id: int
+    scan: ScanResult
+    declarations: tuple[IndexedDeclaration, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class RelationContext:
-    """The read-only project declaration view supplied to one adapter."""
+    """Read-only project declarations and optional file facts for one adapter."""
 
     declarations: tuple[IndexedDeclaration, ...]
+    files: tuple[IndexedSource, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,10 +335,32 @@ class ReferenceUse:
 
 @dataclass(frozen=True, slots=True)
 class ScanResult:
-    """All declaration and reference facts produced by one source parse."""
+    """Declarations, references, lexical facts and diagnostics from one parse."""
 
     declarations: tuple[Declaration, ...]
     references: tuple[ReferenceUse, ...] = ()
+    scopes: tuple[ScopeFact, ...] = ()
+    bindings: tuple[BindingFact, ...] = ()
+    uses: tuple[UseFact, ...] = ()
+    diagnostics: ScanDiagnostics = field(default_factory=ScanDiagnostics)
+
+
+@runtime_checkable
+class FileScanner(Protocol):
+    """Optional support for scanning with a repository-relative POSIX path."""
+
+    def scan_file(self, source: str, *, path: str) -> ScanResult:
+        """Produce scan facts using the source file's repository path."""
+        ...
+
+
+@runtime_checkable
+class ProjectGraphDeriver(Protocol):
+    """Optional support for deriving adapter-owned project graph relations."""
+
+    def derive_graph(self, context: RelationContext) -> RelationBatch:
+        """Derive language graph relations once file and declaration IDs exist."""
+        ...
 
 
 @runtime_checkable

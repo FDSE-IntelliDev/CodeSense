@@ -158,8 +158,8 @@ _WORD = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 _FILE_RESULT_CLAUSE = r"(?:containing|with|matching|that|which|whose|where|for|named)\b"
 _FILE_OUTPUT_REQUEST = re.compile(
     rf"^\s*(?:find|list|show|return)\s+(?:"
-    rf"(?:(?:java|source)\s+)*files\b|"
-    rf"(?:(?:a|an|the|java|source)\s+)+file\b(?=\s*(?:$|[,.?!:]|{_FILE_RESULT_CLAUSE}))|"
+    rf"(?:(?:java|python|source)\s+)*files\b|"
+    rf"(?:(?:a|an|the|java|python|source)\s+)+file\b(?=\s*(?:$|[,.?!:]|{_FILE_RESULT_CLAUSE}))|"
     rf"file\b(?=\s+{_FILE_RESULT_CLAUSE})"
     rf")",
     re.IGNORECASE,
@@ -271,6 +271,10 @@ class Hit:
     line: int
     score: float
     why: str = ""
+    container: str = ""
+    qualified_name: str = ""
+    language: str = ""
+    parse_status: str = "complete"
 
     def __str__(self) -> str:
         where = f"{self.file}:{self.line}"
@@ -408,6 +412,7 @@ def search(
                 llm,
                 progress,
                 route=route,
+                languages=ctx.languages,
             )
         except Exception as exc:  # noqa: BLE001 -- isolate the optional first LLM stage
             understanding_record = {
@@ -623,6 +628,16 @@ def search(
         )
         notes = [*notes, *backfill_notes]
     elapsed = time.perf_counter() - started
+    if ctx.parse_diagnostics:
+        files = {item.file for item in ctx.parse_diagnostics}
+        returned = {hit.file for hit in hits} & files
+        notes = [
+            *notes,
+            (
+                f"partial parse: {len(ctx.parse_diagnostics)} diagnostics in {len(files)} files; "
+                f"{len(returned)} affected files returned; recovered results may be incomplete"
+            ),
+        ]
     _notify(progress, "search.done", route=route, hits=len(hits), elapsed=elapsed)
     return SearchResult(
         query=query,
@@ -811,6 +826,10 @@ def _rank(frag: Frag, limit: int) -> list[Hit]:
                 line=element.span[0] if element.span else 0,
                 score=round(score_of(frag, symbol_id), 4),
                 why=_why(frag, symbol_id),
+                container=element.container,
+                qualified_name=element.qualified_name,
+                language=element.language,
+                parse_status=element.parse_status,
             )
         )
     return found
@@ -828,6 +847,8 @@ def _why(frag: Frag, symbol_id: int) -> str:
     detailed = [h for h in evidence.unit_hits if h.signal != Evidence.COMBINED]
     parts = [f"{h.detail}@{h.field}" for h in sorted(detailed, key=lambda h: -h.score)[:3]]
     parts += [f"{v.label}:{v.reason}" for v in evidence.verdicts[:1]]
+    if frag.nodes[symbol_id].parse_status == "recovered":
+        parts.append("recovered parse")
     return ", ".join(parts)
 
 
@@ -986,6 +1007,8 @@ def _codegen(
     symbols = ctx.symbols.count()
     edges = _edge_estimate(ctx)
     generation_context = {"understanding": understanding} if understanding is not None else {}
+    if ctx.languages:
+        generation_context["languages"] = ctx.languages
     source = generator.generate(
         query,
         project_name,
@@ -1107,6 +1130,7 @@ def _understand_query(
     progress: Progress | None,
     *,
     route: str,
+    languages: Sequence[str] = (),
 ) -> tuple[QueryUnderstandingResult | None, dict[str, object]]:
     """Share bounded semantic extraction, not the planned route's execution."""
     from codesense.llm import QueryUnderstanding
@@ -1114,7 +1138,10 @@ def _understand_query(
     vocab = list(vocabulary[:VOCAB_FOR_PROMPT])
     _notify(progress, f"{route}.understand.start", vocabulary=len(vocab))
     started = time.perf_counter()
-    understood = QueryUnderstanding(llm).understand(query, project or "the project", vocab)
+    language_options = {"languages": languages} if languages else {}
+    understood = QueryUnderstanding(llm).understand(
+        query, project or "the project", vocab, **language_options
+    )
     elapsed = time.perf_counter() - started
     error = None if understood is not None else "query understanding returned no usable result"
     record = {
@@ -1153,7 +1180,9 @@ def _planned(
     from codesense.ql.compile import ResultRelation, build_spec, plan, to_script
     from codesense.ql.term_resolution import TermResolver
 
-    understood, _ = _understand_query(query, project, vocabulary, llm, progress, route="planned")
+    understood, _ = _understand_query(
+        query, project, vocabulary, llm, progress, route="planned", languages=ctx.languages
+    )
     if understood is None:
         raise RuntimeError("the model could not interpret the query")
     # Structured output always makes this decision explicitly. An empty list

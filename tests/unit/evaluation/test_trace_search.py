@@ -11,6 +11,7 @@ from evaluation.trace_search import (
     SearchEpisode,
     extract_trace_answer,
     find_search_episodes,
+    is_production_source,
     is_search_event,
     parse_episode_candidates,
     supervise_search_episodes,
@@ -1319,3 +1320,8 @@ def test_compound_recognition_ignores_comments_and_rejects_ambiguous_calls() -> 
     discovered = find_search_episodes(case.events, case=case)
     assert discovered.episodes == ()
     assert discovered.skip_reasons == ("ambiguous_tool_result",)
+
+
+def test_python_trace_search_excludes_conftest():
+    assert not is_production_source("pkg/conftest.py", "python")
+    assert is_production_source("pkg/contest.py", "python")

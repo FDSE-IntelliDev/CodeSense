@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from codesense.lang.paths import is_test_source
+
 _GOLD_FIELDS = ("answer", "trace_answer", "candidate_answers")
 _GLOB_CHARS = frozenset("*?[]")
 
@@ -71,16 +73,17 @@ def _prefix_metrics(
         while offset < min(k, len(hits)):
             hit = hits[offset]
             offset += 1
-            file, name = _hit_file(hit), _hit_name(hit)
+            file = _hit_file(hit)
             if file in gold_files:
                 matched_files.add(file)
                 if first_rank is None:
                     first_rank = offset
-            function = (file, _function_name(name))
+            function = (file, _hit_callable_name(hit, file=file))
             if function in gold_functions:
                 matched_functions.add(function)
-            if _hit_kind(hit) == "class" and (file, name) in gold_classes:
-                matched_classes.add((file, name))
+            class_name = _hit_class_name(hit, file=file)
+            if _hit_kind(hit) == "class" and (file, class_name) in gold_classes:
+                matched_classes.add((file, class_name))
         result[str(k)] = {
             "file_recall": _ratio(len(matched_files), len(gold_files)),
             "function_recall": _ratio(len(matched_functions), len(gold_functions))
@@ -222,11 +225,16 @@ def _location_metrics(
     )
 
     gold_functions = _unique_pairs(
-        (_path(location.get("file")), _function_name(function))
+        (
+            _path(location.get("file")),
+            _function_name(function, qualified=_path(location.get("file")).lower().endswith(".py")),
+        )
         for location in gold_locations
         for function in _strings(location.get("functions"))
     )
-    hit_functions = _unique_pairs((_hit_file(hit), _function_name(_hit_name(hit))) for hit in hits)
+    hit_functions = _unique_pairs(
+        (_hit_file(hit), _hit_callable_name(hit, file=_hit_file(hit))) for hit in hits
+    )
     hit_function_set = set(hit_functions)
     matched_functions = [pair for pair in gold_functions if pair in hit_function_set]
     file_precision = _ratio(len(matched_files), len(hit_files))
@@ -244,7 +252,9 @@ def _location_metrics(
     )
     # Method hits sharing a class name do not prove the class was retrieved.
     hit_classes = _unique_pairs(
-        (_hit_file(hit), _hit_name(hit)) for hit in hits if _hit_kind(hit) == "class"
+        (_hit_file(hit), _hit_class_name(hit, file=_hit_file(hit)))
+        for hit in hits
+        if _hit_kind(hit) == "class"
     )
     hit_class_set = set(hit_classes)
     matched_classes = [pair for pair in gold_classes if pair in hit_class_set]
@@ -272,21 +282,45 @@ def _location_metrics(
 
 
 def _is_test_file(file: str) -> bool:
-    path = _path(file).lower()
-    parts = path.split("/")
-    return (
-        "/src/test/" in f"/{path}/"
-        or any(part in {"test", "tests"} for part in parts[:-1])
-        or (bool(parts) and parts[-1].endswith("test.java"))
-    )
+    return is_test_source(_path(file))
 
 
 def _path(value: object) -> str:
     return str(value or "").strip().replace("\\", "/").removeprefix("./")
 
 
-def _function_name(value: object) -> str:
-    return str(value or "").strip().split("(", 1)[0].rsplit(".", 1)[-1]
+def _function_name(value: object, *, qualified: bool = False) -> str:
+    name = str(value or "").strip().split("(", 1)[0].strip()
+    return name if qualified else name.rsplit(".", 1)[-1]
+
+
+def _hit_lexical_name(hit: object, *, file: str) -> str:
+    """Prefer explicit Python identity, never infer an absent method owner."""
+    name = _hit_name(hit)
+    if not file.lower().endswith(".py"):
+        return name
+    qualified = _hit_value(hit, "qualified_name")
+    if qualified:
+        return qualified
+    if "." in name:
+        return name
+    container = _hit_value(hit, "container")
+    return f"{container}.{name}" if container and name else name
+
+
+def _hit_callable_name(hit: object, *, file: str) -> str:
+    """Share callable identity between total and prefix scoring."""
+    return _function_name(_hit_lexical_name(hit, file=file), qualified=file.lower().endswith(".py"))
+
+
+def _hit_class_name(hit: object, *, file: str) -> str:
+    """Preserve a Python nested class owner without changing the Java contract."""
+    return _hit_lexical_name(hit, file=file)
+
+
+def _hit_value(hit: object, field: str) -> str:
+    value = hit.get(field, "") if isinstance(hit, Mapping) else getattr(hit, field, "")
+    return str(value or "")
 
 
 def _mappings(value: object) -> tuple[Mapping[str, object], ...]:

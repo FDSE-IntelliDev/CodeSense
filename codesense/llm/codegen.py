@@ -20,6 +20,7 @@ import re
 from collections.abc import Sequence
 
 from codesense.llm.config import LlmConfig
+from codesense.llm.languages import language_context
 from codesense.llm.schema import QueryUnderstandingResult
 
 __all__ = ["OPERATOR_SPEC", "PROMPT", "ScriptGenerator"]
@@ -138,6 +139,7 @@ def _generation_prompt(
     edges: int,
     judge_enabled: bool,
     understanding: QueryUnderstandingResult | None = None,
+    languages: Sequence[str] = (),
 ) -> str:
     """Keep plain codegen unchanged; reuse the same context during repair."""
     prompt = PROMPT.format(
@@ -157,7 +159,7 @@ def _generation_prompt(
             "Keep the original query authoritative; result kinds are enforced by the caller.\n"
             f"```json\n{payload}\n```\n"
         )
-    return prompt
+    return prompt + language_context(languages)
 
 
 class ScriptGenerator:
@@ -177,6 +179,7 @@ class ScriptGenerator:
         edges: int,
         judge_enabled: bool = False,
         understanding: QueryUnderstandingResult | None = None,
+        languages: Sequence[str] = (),
     ) -> str | None:
         """Generate a script without embedding the project vocabulary.
 
@@ -190,6 +193,7 @@ class ScriptGenerator:
             edges=edges,
             judge_enabled=judge_enabled,
             understanding=understanding,
+            languages=languages,
         )
         content = self._ask(prompt)
         return _script_from_content(content)
@@ -205,6 +209,7 @@ class ScriptGenerator:
         edges: int,
         judge_enabled: bool = False,
         understanding: QueryUnderstandingResult | None = None,
+        languages: Sequence[str] = (),
     ) -> str | None:
         """Ask for a full corrected script after a pre-execution failure."""
         original_prompt = _generation_prompt(
@@ -214,6 +219,7 @@ class ScriptGenerator:
             edges=edges,
             judge_enabled=judge_enabled,
             understanding=understanding,
+            languages=languages,
         )
         content = self._ask(
             REPAIR_PROMPT.format(

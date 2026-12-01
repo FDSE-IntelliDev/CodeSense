@@ -7,9 +7,13 @@ function lives here rather than there.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING
 
 from codesense.ql.store import Expansion, InMemoryExpansionTable
+
+if TYPE_CHECKING:
+    from codesense.lang.base import Language
 
 __all__ = ["build_expansion_table"]
 
@@ -17,24 +21,23 @@ __all__ = ["build_expansion_table"]
 def build_expansion_table(
     *,
     lexical: Mapping[str, Sequence[tuple[str, float, str]]] | None = None,
-    language: object | None = None,
+    language: Language | None = None,
+    languages: Iterable[Language] = (),
 ) -> InMemoryExpansionTable:
     """Build the expansion table.
 
-    ``lexical`` is what the lexical/vector chain produced (canonical word to
-    the project's actual spelling); ``language`` contributes whatever
-    relations its frameworks declare as fact.
-
-    Their key spaces do not overlap -- meta-annotation keys all carry ``@``
-    -- so merging needs no conflict handling. Should a key collide anyway,
-    ``lexical`` goes first and both entries are kept: meta-annotations are
-    facts and lexical entries are estimates, so let scoring separate them
-    rather than discarding either here.
+    Lexical and vector rules apply to any language. A framework rule
+    applies only to postings owned by the adapter that contributed it.
+    The single-adapter argument remains compatible with existing callers.
     """
     table: dict[str, list[Expansion]] = {}
-    if language is not None:
-        for key, entries in language.expansions().items():
-            table[key] = [Expansion(target, score, reason) for target, score, reason in entries]
+    adapters = languages if language is None else (language, *languages)
+    for adapter in adapters:
+        for key, entries in adapter.expansions().items():
+            table.setdefault(key, []).extend(
+                Expansion(target, score, reason, target_language=adapter.name)
+                for target, score, reason in entries
+            )
     for key, entries in (lexical or {}).items():
         table.setdefault(key, []).extend(
             Expansion(target, score, reason) for target, score, reason in entries

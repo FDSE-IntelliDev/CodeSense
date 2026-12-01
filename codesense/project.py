@@ -34,6 +34,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from codesense.index import Index, IndexMeta
+from codesense.lang import adapter_versions
 from codesense.search import SearchResult, representative_vocabulary, search
 
 __all__ = ["Project"]
@@ -184,6 +185,7 @@ class Project:
                 postings=stats.postings,
                 edges=stats.edges,
                 language=", ".join(stats.languages),
+                parser_versions=adapter_versions(stats.languages),
             ),
             payload=result.payload,
         )

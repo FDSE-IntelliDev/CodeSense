@@ -74,32 +74,37 @@ def collect_term_hits(
     found: dict[int, list[UnitHit]] = defaultdict(list)
     resolver = TermResolver(ctx)
 
+    # Term statistics retain the full index denominator and are shared by
+    # all eligible postings for one indexed spelling.
+    stats: dict[str, TermInfo | None] = {}
     for term in terms:
-        for surface in resolver.surfaces(term.value):
-            info = ctx.postings.term_info(surface.target)
+        for hit in resolver.resolved_postings(term.value):
+            posting, surface = hit.posting, hit.surface
+            if allowed is not None and posting.field not in allowed:
+                continue
+            if surface.target not in stats:
+                stats[surface.target] = ctx.postings.term_info(surface.target)
+            info = stats[surface.target]
             if info is None or _too_generic(surface, info, ctx):
                 continue
-            for posting in ctx.postings.lookup(surface.target):
-                if allowed is not None and posting.field not in allowed:
-                    continue
-                score = (
-                    weight
-                    * term.weight
-                    * surface.score
-                    * ctx.field_weights.weight(posting.field)
-                    * info.icf_ratio
+            score = (
+                weight
+                * term.weight
+                * surface.score
+                * ctx.field_weights.weight(posting.field)
+                * info.icf_ratio
+            )
+            if score < ctx.min_hit_score:
+                continue
+            found[posting.symbol_id].append(
+                UnitHit(
+                    unit=unit,
+                    signal=signal,
+                    detail=_detail(term, surface),
+                    field=str(posting.field),
+                    score=score,
                 )
-                if score < ctx.min_hit_score:
-                    continue
-                found[posting.symbol_id].append(
-                    UnitHit(
-                        unit=unit,
-                        signal=signal,
-                        detail=_detail(term, surface),
-                        field=str(posting.field),
-                        score=score,
-                    )
-                )
+            )
     return {sid: tuple(hits) for sid, hits in found.items()}
 
 

@@ -127,8 +127,16 @@ def relation_lift(
             for relation in ctx.edges.out_edges(node, kinds=(stratum.kind,))
             if relation.target_id in stratum.destination_ids
         )
+        # A file→declaration edge must not also count as file→file background.
+        # Filter physical roles before estimating density; no global symbol scan.
+        source_file = ctx.symbols.get(sampled[0]).kind == "file"
+        destination_file = ctx.symbols.get(next(iter(stratum.destination_ids))).kind == "file"
         stratum_edges = (
-            sum(ctx.edges.degree(node, kinds=(stratum.kind,)) for node in sampled) * scale
+            sum(
+                _role_degree(node, ctx, stratum.kind, source_file, destination_file)
+                for node in sampled
+            )
+            * scale
         )
         crossing += stratum_crossing
         expected += (
@@ -146,6 +154,26 @@ def relation_lift(
         return 0.0, "the graph has no edges"
     lift = crossing / expected
     return lift, f"{crossing:.0f} crossings vs {expected:.0f} expected ({lift:.2f}x)"
+
+
+def _role_degree(
+    node: int, ctx: EvalContext, kind: str, source_file: bool, target_file: bool
+) -> int:
+    """Retain the legacy degree baseline within a homogeneous endpoint role."""
+    count = sum(
+        1
+        for edge in ctx.edges.out_edges(node, kinds=(kind,))
+        if (target := ctx.symbols.get(edge.target_id)) is not None
+        and (target.kind == "file") == target_file
+    )
+    if source_file == target_file:
+        count += sum(
+            1
+            for edge in ctx.edges.in_edges(node, kinds=(kind,))
+            if (source := ctx.symbols.get(edge.source_id)) is not None
+            and (source.kind == "file") == source_file
+        )
+    return count
 
 
 def validate_relations(

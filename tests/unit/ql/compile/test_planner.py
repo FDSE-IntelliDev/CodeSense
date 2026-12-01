@@ -586,10 +586,10 @@ class TestSpecRobustness:
             ("file", ("file",)),
             ("class", ("class",)),
             ("type", ("class", "interface", "enum", "record", "annotation_type")),
-            ("function", ("method", "constructor")),
+            ("function", ("function", "method", "constructor")),
             (
                 ["FILE", "function", "file", "method", "unknown"],
-                ("file", "method", "constructor"),
+                ("file", "function", "method", "constructor"),
             ),
             (None, ()),
         ],

@@ -30,10 +30,15 @@ from codesense.indexing.postings import PostingTable, declaration_terms
 from codesense.indexing.relations import build_relation_edges, deduplicate_edge_rows
 from codesense.lang.base import (
     Declaration,
+    FileScanner,
     IndexedDeclaration,
+    IndexedSource,
     Language,
+    ParserUnavailableError,
+    ProjectGraphDeriver,
     ReferenceUse,
     RelationContext,
+    ScanResult,
 )
 from codesense.text.corpus import corpus_sentences, source_files
 from codesense.text.split import Splitter, split_identifier
@@ -78,6 +83,8 @@ class Stats:
     relation_ambiguous: int = 0
     relation_skipped: int = 0
     relation_failures: int = 0
+    recovered_files: int = 0
+    complete_files: int = 0
 
 
 @dataclass
@@ -98,6 +105,7 @@ class _IndexedFile:
     lines: int
     declarations: tuple[tuple[Declaration, int], ...]
     references: tuple[ReferenceUse, ...]
+    scan: ScanResult
 
 
 def build_index(
@@ -121,13 +129,17 @@ def build_index(
     if not languages:
         raise ValueError("no language adapters available; cannot index anything")
 
-    stats = Stats(languages=tuple(language.name for language in languages))
+    stats = Stats()
     symbols: list[dict[str, Any]] = []
     indexed_files: list[_IndexedFile] = []
     sentences: list[list[str]] = []
     postings = PostingTable()
     graphs = {
-        language.name: GraphBuilder(language.container_kinds, _CALLABLE_KINDS)
+        language.name: (
+            None
+            if isinstance(language, ProjectGraphDeriver)
+            else GraphBuilder(language.container_kinds, _CALLABLE_KINDS)
+        )
         for language in languages
     }
 
@@ -149,6 +161,7 @@ def build_index(
     # stable. Their own order is language-independent and reproducible.
     stats.declarations = len(symbols)
     in_file_edges: list[dict[str, Any]] = []
+    language_files: dict[str, list[IndexedSource]] = {}
     for record in sorted(indexed_files, key=lambda item: (item.path, item.language)):
         file_id = len(symbols) + 1
         symbols.append(
@@ -163,6 +176,7 @@ def build_index(
                 "doc": "",
                 "language": record.language,
                 "modifiers": [],
+                "parse_status": "recovered" if record.scan.diagnostics.items else "complete",
             }
         )
         in_file_edges.extend(
@@ -176,12 +190,18 @@ def build_index(
             }
             for _, declaration_id in record.declarations
         )
-        graphs[record.language].observe_file(
-            record.path,
-            file_id,
-            record.declarations,
-            record.references,
+        language_files.setdefault(record.language, []).append(
+            IndexedSource(
+                record.path,
+                file_id,
+                record.scan,
+                tuple(IndexedDeclaration(i, record.path, d) for d, i in record.declarations),
+            )
         )
+        builder = graphs[record.language]
+        if builder is not None:
+            builder.observe_file(record.path, file_id, record.declarations, record.references)
+    stats.languages = tuple(sorted(language_files))
     stats.symbols = len(symbols)
     if segment:
         stats.segmented = _segment_compounds(postings)
@@ -191,26 +211,27 @@ def build_index(
     symbol_ids = {row["symbol_id"] for row in symbols}
     for language in languages:
         builder = graphs[language.name]
-        graph_edges += builder.build()
-        stats.contains += builder.stats.contains
-        stats.calls += builder.stats.calls
-        stats.typed += builder.stats.typed
-        stats.ambiguous += builder.stats.ambiguous
-        stats.unresolved += builder.stats.unresolved
-        stats.references += builder.stats.references
-        stats.imports += builder.stats.imports
-        stats.reference_ambiguous += builder.stats.reference_ambiguous
-        stats.reference_unresolved += builder.stats.reference_unresolved
+        if builder is not None:
+            graph_edges += builder.build()
+            stats.contains += builder.stats.contains
+            stats.calls += builder.stats.calls
+            stats.typed += builder.stats.typed
+            stats.ambiguous += builder.stats.ambiguous
+            stats.unresolved += builder.stats.unresolved
+            stats.references += builder.stats.references
+            stats.imports += builder.stats.imports
+            stats.reference_ambiguous += builder.stats.reference_ambiguous
+            stats.reference_unresolved += builder.stats.reference_unresolved
+        files = tuple(language_files.get(language.name, ()))
         context = RelationContext(
-            tuple(
-                IndexedDeclaration(symbol_id, record.path, declaration)
-                for record in indexed_files
-                if record.language == language.name
-                for declaration, symbol_id in record.declarations
-            )
+            tuple(declaration for record in files for declaration in record.declarations), files
         )
         try:
-            batch = language.derive_relations(context)
+            batch = (
+                language.derive_graph(context)
+                if isinstance(language, ProjectGraphDeriver)
+                else language.derive_relations(context)
+            )
             language_edges = build_relation_edges(batch.facts, symbol_ids=symbol_ids)
         except Exception as exc:  # noqa: BLE001 -- one relation pass must not sink the index
             stats.relation_failures += 1
@@ -243,6 +264,27 @@ def build_index(
             "postings": flat,
             "edges": edges,
             "declaration_count": stats.declarations,
+            "scan_diagnostics": {
+                record.path: {
+                    "items": [
+                        {
+                            "code": item.code,
+                            "span": [
+                                item.span.line,
+                                item.span.column,
+                                item.span.end_line,
+                                item.span.end_column,
+                            ],
+                            "message": item.message,
+                        }
+                        for item in record.scan.diagnostics.items
+                    ],
+                    "recovered_declarations": record.scan.diagnostics.recovered_declarations,
+                    "skipped_declarations": record.scan.diagnostics.skipped_declarations,
+                }
+                for record in indexed_files
+                if record.scan.diagnostics.items
+            },
         },
         sentences=sentences,
         stats=stats,
@@ -256,20 +298,32 @@ def _scan_language(
     indexed_files: list[_IndexedFile],
     sentences: list[list[str]],
     postings: PostingTable,
-    graph: GraphBuilder,
+    graph: GraphBuilder | None,
     stats: Stats,
     progress: Callable[[int, int], None] | None,
     corpus_observer: Callable[[str, Sequence[Sequence[str]]], None] | None,
 ) -> None:
     for path in source_files(root, language):
         stats.files += 1
+        relative = path.relative_to(root).as_posix()
         try:
             source = path.read_text(encoding="utf-8", errors="replace")
-            scan_result = language.scan(source)
+            scan_result = (
+                language.scan_file(source, path=relative)
+                if isinstance(language, FileScanner)
+                else language.scan(source)
+            )
+        except ParserUnavailableError:
+            raise
         except Exception as exc:  # noqa: BLE001 -- one bad file must not halt the build
             stats.failed += 1
             _log.warning("skipped %s: %s", path, exc)
             continue
+
+        if scan_result.diagnostics.items:
+            stats.recovered_files += 1
+        else:
+            stats.complete_files += 1
 
         kept = [
             declaration
@@ -288,7 +342,8 @@ def _scan_language(
             declarations.append((declaration, symbol_id))
             stats.annotations += len(declaration.annotations)
             postings.add_all(declaration_terms(declaration, split_identifier, language), symbol_id)
-            graph.observe(declaration, symbol_id)
+            if graph is not None:
+                graph.observe(declaration, symbol_id)
         indexed_files.append(
             _IndexedFile(
                 path=path.relative_to(root).as_posix(),
@@ -296,6 +351,7 @@ def _scan_language(
                 lines=max(1, len(source.splitlines())),
                 declarations=tuple(declarations),
                 references=scan_result.references,
+                scan=scan_result,
             )
         )
         if progress is not None and stats.files % 200 == 0:
@@ -329,4 +385,9 @@ def _symbol_row(
         "doc": declaration.doc[:DOC_KEEP_CHARS],
         "language": language,
         "modifiers": sorted(declaration.modifiers),
+        "qualified_name": declaration.qualified_name,
+        "parse_status": declaration.parse_status,
+        "definition_line": (
+            declaration.definition_span.line if declaration.definition_span else declaration.line
+        ),
     }

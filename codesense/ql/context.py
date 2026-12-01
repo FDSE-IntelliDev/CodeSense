@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from codesense.ql.fields import DEFAULT_FIELD_WEIGHTS, FieldWeights
+from codesense.ql.frag import ParseDiagnostic
 from codesense.ql.judge import Judge, NullJudge
 from codesense.ql.store.base import EdgeStore, ExpansionTable, PostingIndex, SymbolStore
 
@@ -43,6 +44,8 @@ class EvalContext:
     #: Minimum score for a single piece of evidence. Anything below is
     #: dropped so the evidence trail does not drown in noise.
     min_hit_score: float = 1e-6
+    parse_diagnostics: tuple[ParseDiagnostic, ...] = ()
+    languages: tuple[str, ...] = ()
 
     @property
     def population(self) -> int:

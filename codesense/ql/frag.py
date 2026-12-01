@@ -22,6 +22,7 @@ __all__ = [
     "Evidence",
     "Frag",
     "Path",
+    "ParseDiagnostic",
     "UnitHit",
     "Verdict",
 ]
@@ -31,6 +32,16 @@ __all__ = [
 EdgeKey = tuple[int, int, str]
 
 _T = TypeVar("_T")
+
+
+@dataclass(frozen=True, slots=True)
+class ParseDiagnostic:
+    """Language-neutral source quality evidence loaded from an index artifact."""
+
+    file: str
+    code: str
+    span: tuple[int, int, int, int]
+    message: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +63,9 @@ class Element:
     language: str = ""
     doc: str = ""
     modifiers: frozenset[str] = frozenset()
+    qualified_name: str = ""
+    parse_status: str = "complete"
+    definition_line: int = 0
 
 
 @dataclass(frozen=True, slots=True)

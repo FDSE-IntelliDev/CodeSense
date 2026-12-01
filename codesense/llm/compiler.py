@@ -34,6 +34,7 @@ from collections.abc import Sequence
 from pydantic import ValidationError
 
 from codesense.llm.config import LlmConfig
+from codesense.llm.languages import language_context
 from codesense.llm.schema import QueryUnderstandingResult, query_understanding_response_format
 
 __all__ = ["PROMPT", "REPAIR_PROMPT", "QueryUnderstanding"]
@@ -69,7 +70,7 @@ Requirements:
   result endpoint to state whether the returned objects are the source or the
   target of that relation.
 - Targets are hard result kinds. Supported meanings are file, type, class,
-  interface, enum, record, function, method, constructor, field, and
+  interface, enum, record, function, method, constructor, field, variable, and
   annotation. Use an empty target list when the query does not request a kind.
 - Annotations may name framework annotations absent from the vocabulary.
 - The criterion must be specific and falsifiable for optional result judging.
@@ -111,6 +112,8 @@ class QueryUnderstanding:
         query: str,
         project: str,
         vocabulary: Sequence[tuple[str, int]],
+        *,
+        languages: Sequence[str] = (),
     ) -> QueryUnderstandingResult | None:
         """Interpret: pick terms, score them, group by meaning, state
         relations, write a criterion.
@@ -125,7 +128,7 @@ class QueryUnderstanding:
             project=project,
             query=query,
             vocab=_format_vocabulary(vocabulary),
-        )
+        ) + language_context(languages)
         prompt = original_prompt
         for attempt in range(self._max_repairs + 1):
             message = self._ask(prompt)
