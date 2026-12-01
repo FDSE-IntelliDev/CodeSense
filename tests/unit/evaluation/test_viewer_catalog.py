@@ -7,6 +7,27 @@ import pytest
 from tests.unit.evaluation.test_evaluation_compare_viewer import _case, _report
 
 
+def test_catalog_lists_and_compares_ultra_results_not_declared_in_config(tmp_path):
+    from evaluation.viewer.catalog import ReportCatalog
+
+    case = _case("q")
+    base = case["evaluation"]["routes"].pop("search")
+    case["evaluation"]["routes"] = {"codegen": base, "ultra-codegen": dict(base)}
+    _report(tmp_path / "ultra.json", [case], routes=["codegen"])
+    _report(tmp_path / "baseline.json", [_case("q")])
+    catalog = ReportCatalog({"CodeSense": tmp_path})
+
+    reports = catalog.refresh()["reports"]
+    ultra = next(item for item in reports if item["path"] == "ultra.json")
+    assert ultra["routes"] == ["codegen", "ultra-codegen"]
+    rows = catalog.load([item["id"] for item in reports], "compare")["snapshot"]["records"][0][
+        "results"
+    ]
+    ultra_row = next(row for row in rows if row["route"] == "ultra-codegen")
+    assert ultra_row["status"] == "completed"
+    assert ultra_row["result"]["metrics"]["file_recall"] == 1.0
+
+
 def test_discovers_only_reports_with_unique_ids_and_caches_unchanged_files(tmp_path, monkeypatch):
     from evaluation.viewer.catalog import ReportCatalog
 

@@ -280,7 +280,10 @@ def _parser() -> argparse.ArgumentParser:
         "--route",
         default="codegen",
         choices=ROUTES,
-        help="codegen writes a script, planned plans, lexical uses no model",
+        help=(
+            "codegen writes a script, ultra-codegen adds understanding, "
+            "planned plans, lexical uses no model"
+        ),
     )
     query.add_argument("-n", "--limit", type=int, default=20, help="how many results")
     query.add_argument(

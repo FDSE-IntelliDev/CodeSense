@@ -69,6 +69,28 @@ def test_current_report_keeps_trace_coverage_for_the_final_summary(tmp_path: Pat
     assert snapshot["summary"]["trace_coverage"] == coverage
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_report_discovers_ultra_results_missing_from_config(tmp_path: Path, legacy: bool) -> None:
+    from evaluation.viewer.reports import read_evaluation_report
+
+    result = {
+        "actual_route": "codegen",
+        "route_fidelity": False,
+        "script": "answer = top(candidates, 20)",
+        "metrics": {"file_recall": 0.5},
+        "understanding": {"status": "failed", "error": "schema failure", "result": None},
+    }
+    evaluation = {"query": "find files", "routes": {"ultra-codegen": result}}
+    case = {"searches": [evaluation]} if legacy else {"evaluation": evaluation}
+    path = tmp_path / "report.json"
+    _write_report(path, [case])
+
+    snapshot = read_evaluation_report(path)
+
+    assert snapshot["meta"]["routes"] == ["lexical", "planned", "ultra-codegen"]
+    assert snapshot["records"][0]["evaluation"]["routes"]["ultra-codegen"] == result
+
+
 def test_offline_meta_preserves_optional_budget_fields(tmp_path: Path) -> None:
     from evaluation.viewer.reports import read_evaluation_report
 

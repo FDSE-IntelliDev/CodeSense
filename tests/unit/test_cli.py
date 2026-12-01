@@ -33,6 +33,12 @@ def repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def test_ultra_codegen_is_an_independent_cli_route():
+    args = _parser().parse_args(["query", "find allocation", "--route", "ultra-codegen"])
+    assert args.route == "ultra-codegen"
+    assert _parser().parse_args(["query", "find allocation"]).route == "codegen"
+
+
 class TestFindIndex:
     def test_finds_an_index_in_the_directory_itself(self, repo: Path) -> None:
         assert find_index(repo) == repo / INDEX_DIR

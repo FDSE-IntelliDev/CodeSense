@@ -1,6 +1,6 @@
 """Turning a query into ranked results.
 
-Three routes, and the choice between them is a real trade-off:
+Four routes, and the choice between them is a real trade-off:
 
     codegen   the model writes a query script from the query and operator spec.
               Best measured recall (R@100 58% over three samples) and the only
@@ -13,6 +13,8 @@ Three routes, and the choice between them is a real trade-off:
               expansion table grounds them to. Weak on its own, but it is what
               runs when there is no API key, and it is the floor everything
               else is measured against.
+    ultra-codegen first extracts structured understanding, then shares the
+              codegen script pipeline. Two normal LLM stages, not a new executor.
 
 Every route returns the same `SearchResult`, and every route carries the
 script or plan that produced it. **The artifact is the point**: a result you
@@ -31,6 +33,7 @@ from functools import partial, wraps
 from typing import Any
 
 from codesense.llm.codegen import CODEGEN_CANDIDATE_LIMIT
+from codesense.llm.schema import QueryUnderstandingResult
 from codesense.ql.compile.spec import normalise_target
 from codesense.ql.context import EvalContext
 from codesense.ql.frag import Evidence, Frag, UnitHit, Verdict
@@ -42,6 +45,7 @@ from codesense.ql.satisfiers import AnnotationSatisfier, LexicalSatisfier, Modif
 from codesense.ql.unit import QueryUnit, Term
 
 __all__ = [
+    "CODEGEN_ROUTES",
     "CodegenSupplementation",
     "Hit",
     "IntentFallbackPolicy",
@@ -55,7 +59,8 @@ _log = logging.getLogger(__name__)
 
 Progress = Callable[..., None]
 
-ROUTES = ("codegen", "planned", "lexical")
+CODEGEN_ROUTES = ("codegen", "ultra-codegen")
+ROUTES = ("codegen", "planned", "lexical", "ultra-codegen")
 
 #: How much vocabulary goes into the prompt. The whole thing does not fit for a
 #: large project, and the tail is mostly typos and one-off locals.
@@ -298,6 +303,7 @@ class SearchResult:
     target: tuple[str, ...] = ()
     elapsed: float = 0.0
     supplementation: CodegenSupplementation | None = None
+    understanding: dict[str, object] | None = None
 
     def __len__(self) -> int:
         return len(self.hits)
@@ -355,12 +361,12 @@ def search(
     """
     if route not in ROUTES:
         raise ValueError(f"route must be one of {ROUTES}, got {route!r}")
-    if route == "codegen" and (
+    if route in CODEGEN_ROUTES and (
         isinstance(limit, bool)
         or not isinstance(limit, int)
         or not 0 <= limit <= CODEGEN_CANDIDATE_LIMIT
     ):
-        raise ValueError(f"codegen limit must be an integer from 0 to {CODEGEN_CANDIDATE_LIMIT}")
+        raise ValueError(f"{route} limit must be an integer from 0 to {CODEGEN_CANDIDATE_LIMIT}")
     if max_codegen_repairs < 0:
         raise ValueError("max_codegen_repairs must be non-negative")
     started = time.perf_counter()
@@ -386,9 +392,53 @@ def search(
         _notify(progress, "route.fallback", route=route, fallback="lexical", reason="no LLM")
         route = "lexical"
 
-    runner = {"codegen": _codegen, "planned": _planned, "lexical": _lexical}[route]
-    if route == "codegen":
+    understood = None
+    understanding_record = None
+    route_target_hint = None
+    preparation_notes: list[str] = []
+    if route == "ultra-codegen":
+        # Preparation changes only this independent route. A failed semantic
+        # extraction still gets one ordinary codegen attempt, not lexical yet.
+        understanding_started = time.perf_counter()
+        try:
+            understood, understanding_record = _understand_query(
+                query,
+                project,
+                vocabulary,
+                llm,
+                progress,
+                route=route,
+            )
+        except Exception as exc:  # noqa: BLE001 -- isolate the optional first LLM stage
+            understanding_record = {
+                "status": "failed",
+                "elapsed": time.perf_counter() - understanding_started,
+                "result": None,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if understood is None:
+            reason = str(understanding_record["error"])
+            preparation_notes.append(
+                f"ultra-codegen understanding failed ({reason}); fell back to codegen"
+            )
+            _notify(progress, "route.fallback", route=route, fallback="codegen", reason=reason)
+            route = "codegen"
+        else:
+            route_target_hint = normalise_target(understood.targets)
+
+    # A model hint is not a caller override. In particular, an empty tuple is
+    # an explicit model decision which must survive lexical degradation.
+    runner_target = requested_target if target_was_explicit else route_target_hint
+    runner = {
+        "codegen": _codegen,
+        "ultra-codegen": _codegen,
+        "planned": _planned,
+        "lexical": _lexical,
+    }[route]
+    if route in CODEGEN_ROUTES:
         runner = partial(runner, max_repairs=max_codegen_repairs)
+        if understood is not None:
+            runner = partial(runner, understanding=understood)
     _notify(progress, "route.start", route=route)
     try:
         frag, script, notes, route_target = runner(
@@ -397,7 +447,7 @@ def search(
             project,
             vocabulary,
             llm,
-            requested_target,
+            runner_target,
             target_was_explicit,
             judge,
             limit,
@@ -418,7 +468,7 @@ def search(
             project,
             vocabulary,
             None,
-            requested_target,
+            runner_target,
             target_was_explicit,
             judge,
             limit,
@@ -473,7 +523,7 @@ def search(
             project,
             vocabulary,
             None,
-            requested_target,
+            runner_target,
             target_was_explicit,
             judge,
             limit,
@@ -482,6 +532,7 @@ def search(
         notes = [f"{route} failed ({type(exc).__name__}: {exc}); fell back to lexical", *notes]
         route = "lexical"
 
+    notes = [*preparation_notes, *notes]
     _notify(progress, "route.done", route=route, candidates=len(frag), target=route_target)
 
     effective_target = (
@@ -558,7 +609,7 @@ def search(
 
     hits = _rank(frag, limit)
     supplementation = None
-    if route == "codegen":
+    if route in CODEGEN_ROUTES:
         hits, supplementation, backfill_notes = _backfill_codegen(
             hits,
             query,
@@ -582,6 +633,7 @@ def search(
         target=effective_target,
         elapsed=elapsed,
         supplementation=supplementation,
+        understanding=understanding_record,
     )
 
 
@@ -920,6 +972,7 @@ def _codegen(
     progress: Progress | None,
     *,
     max_repairs: int = 1,
+    understanding: QueryUnderstandingResult | None = None,
 ) -> tuple[Frag, str, list[str], tuple[str, ...] | None]:
     """Repair only static script errors, then execute the valid script once."""
     from codesense.llm import ScriptGenerator
@@ -932,12 +985,14 @@ def _codegen(
     project_name = project or "the project"
     symbols = ctx.symbols.count()
     edges = _edge_estimate(ctx)
+    generation_context = {"understanding": understanding} if understanding is not None else {}
     source = generator.generate(
         query,
         project_name,
         symbols=symbols,
         edges=edges,
         judge_enabled=judge,
+        **generation_context,
     )
     attempts = 1
     if not source:
@@ -982,6 +1037,7 @@ def _codegen(
                     symbols=symbols,
                     edges=edges,
                     judge_enabled=judge,
+                    **generation_context,
                 )
             except Exception as repair_exc:
                 repair_diagnostic = f"repair failed: {type(repair_exc).__name__}: {repair_exc}"
@@ -1043,6 +1099,43 @@ def _codegen(
     )
 
 
+def _understand_query(
+    query: str,
+    project: str,
+    vocabulary: Sequence[tuple[str, int]],
+    llm: Any,
+    progress: Progress | None,
+    *,
+    route: str,
+) -> tuple[QueryUnderstandingResult | None, dict[str, object]]:
+    """Share bounded semantic extraction, not the planned route's execution."""
+    from codesense.llm import QueryUnderstanding
+
+    vocab = list(vocabulary[:VOCAB_FOR_PROMPT])
+    _notify(progress, f"{route}.understand.start", vocabulary=len(vocab))
+    started = time.perf_counter()
+    understood = QueryUnderstanding(llm).understand(query, project or "the project", vocab)
+    elapsed = time.perf_counter() - started
+    error = None if understood is not None else "query understanding returned no usable result"
+    record = {
+        "status": "completed" if understood is not None else "failed",
+        "elapsed": elapsed,
+        "result": understood.model_dump(mode="json") if understood is not None else None,
+        "error": error,
+    }
+    if understood is not None:
+        _notify(
+            progress,
+            f"{route}.understand.done",
+            terms=sum(len(unit.terms) for unit in understood.units),
+            relations=len(understood.relations),
+            elapsed=elapsed,
+        )
+    else:
+        _notify(progress, f"{route}.understand.failed", reason=error, elapsed=elapsed)
+    return understood, record
+
+
 def _planned(
     query: str,
     ctx: EvalContext,
@@ -1056,23 +1149,13 @@ def _planned(
     progress: Progress | None,
 ) -> tuple[Frag, str, list[str], tuple[str, ...] | None]:
     """Model proposes, statistics validate, the planner orders."""
-    from codesense.llm import EndpointKind, QueryUnderstanding
+    from codesense.llm import EndpointKind
     from codesense.ql.compile import ResultRelation, build_spec, plan, to_script
     from codesense.ql.term_resolution import TermResolver
 
-    vocab = list(vocabulary)[:VOCAB_FOR_PROMPT]
-    _notify(progress, "planned.understand.start", vocabulary=len(vocab))
-    understood_started = time.perf_counter()
-    understood = QueryUnderstanding(llm).understand(query, project or "the project", vocab)
+    understood, _ = _understand_query(query, project, vocabulary, llm, progress, route="planned")
     if understood is None:
         raise RuntimeError("the model could not interpret the query")
-    _notify(
-        progress,
-        "planned.understand.done",
-        terms=sum(len(unit.terms) for unit in understood.units),
-        relations=len(understood.relations),
-        elapsed=time.perf_counter() - understood_started,
-    )
     # Structured output always makes this decision explicitly. An empty list
     # suppresses the weaker query-text heuristic unless the caller overrides it.
     route_target = target if target_was_explicit else normalise_target(understood.targets)

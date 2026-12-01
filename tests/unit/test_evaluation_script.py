@@ -13,7 +13,8 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "evaluation.py"
 
 
-def test_codegen_primary_metrics_and_hit_sources_are_preserved() -> None:
+@pytest.mark.parametrize("route", ["codegen", "ultra-codegen"])
+def test_codegen_primary_metrics_and_hit_sources_are_preserved(route) -> None:
     from codesense.search import CodegenSupplementation, Hit, SearchResult
 
     module = _load_script()
@@ -27,7 +28,7 @@ def test_codegen_primary_metrics_and_hit_sources_are_preserved() -> None:
             return SearchResult(
                 query,
                 [first, second],
-                "codegen",
+                route,
                 "original",
                 supplementation=CodegenSupplementation((first,), True, (2,)),
             )
@@ -38,31 +39,79 @@ def test_codegen_primary_metrics_and_hit_sources_are_preserved() -> None:
             "query": "work",
             "answer": [{"file": "B.java", "functions": ["work"]}],
         },
-        routes=("codegen",),
+        routes=(route,),
         limit=20,
         metric_cutoffs=(1, 5, 20),
-    )["routes"]["codegen"]
-    assert calls == [{"route": "codegen", "limit": 20}]
+    )["routes"][route]
+    assert calls == [{"route": route, "limit": 20}]
     assert result["metrics"]["file_recall"] == 1
     assert result["primary"]["metrics"]["file_recall"] == 0
     assert result["metrics"]["at_k"]["1"]["file_recall"] == 0
     assert result["metrics"]["at_k"]["5"]["file_recall"] == 1
     assert result["retrieval_stats"]["backfill_count"] == 1
-    assert result["retrieval_mode"] == "codegen_with_lexical_backfill"
+    assert result["retrieval_mode"] == route + "_with_lexical_backfill"
     assert result["supplementation"]["relation_verified"] is False
-    assert [hit["source"] for hit in result["hits"]] == ["codegen", "lexical_backfill"]
+    assert [hit["source"] for hit in result["hits"]] == [route, "lexical_backfill"]
     assert result["script"] == "original" and result["route_fidelity"] is True
 
 
 @pytest.mark.parametrize("limit,cutoffs", [(20, (50,)), (21, ())])
-def test_invalid_budget_fails_before_evaluation_side_effects(monkeypatch, limit, cutoffs) -> None:
+@pytest.mark.parametrize("route", ["codegen", "ultra-codegen"])
+def test_invalid_budget_fails_before_evaluation_side_effects(
+    monkeypatch, limit, cutoffs, route
+) -> None:
     module = _load_script()
     module.SEARCH_LIMIT = limit
     module.METRIC_CUTOFFS = cutoffs
-    module.ROUTES = ("codegen",)
+    module.ROUTES = (route,)
     monkeypatch.setattr(module, "_read_jsonl", lambda *a: pytest.fail("read benchmark"))
     with pytest.raises(ValueError):
         module.main()
+
+
+@pytest.mark.parametrize("degraded", [False, True])
+def test_evaluate_query_keeps_four_independent_routes(degraded):
+    from codesense.search import CodegenSupplementation, Hit, SearchResult
+
+    module, calls = _load_script(), []
+    understanding = {
+        "status": "failed" if degraded else "completed",
+        "elapsed": 5.0,
+        "error": "unavailable" if degraded else None,
+        "result": None if degraded else {"targets": ["file"]},
+    }
+
+    class Project:
+        def search(self, query, *, route, limit):
+            calls.append(route)
+            actual = "codegen" if degraded and route == "ultra-codegen" else route
+            hit = Hit(1, 1, "run", "method", "A.java", 1, 0.9)
+            return SearchResult(
+                query,
+                [hit],
+                actual,
+                "script-" + route,
+                elapsed=7.0,
+                understanding=understanding if route == "ultra-codegen" else None,
+                supplementation=CodegenSupplementation((hit,), False)
+                if actual in {"codegen", "ultra-codegen"}
+                else None,
+            )
+
+    result = module._evaluate_query(
+        Project(), {"query": "run", "answer": [{"file": "A.java"}]}, routes=module.ROUTES, limit=20
+    )["routes"]
+    assert calls == ["lexical", "planned", "codegen", "ultra-codegen"]
+    assert list(result) == calls
+    assert result["codegen"]["script"] == "script-codegen"
+    ultra = result["ultra-codegen"]
+    assert ultra["understanding"] == understanding and ultra["elapsed"] == 7
+    assert ultra["actual_route"] == ("codegen" if degraded else "ultra-codegen")
+    assert ultra["route_fidelity"] is (not degraded) and ultra["metrics"]["file_recall"] == 1
+    assert ultra["script"] == "script-ultra-codegen"
+    assert ultra["retrieval_mode"] == ("codegen" if degraded else "ultra-codegen")
+    assert ultra["hits"][0]["source"] == ultra["actual_route"]
+    assert result["codegen"]["route_fidelity"] is True
 
 
 def _load_script() -> ModuleType:

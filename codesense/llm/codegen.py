@@ -2,9 +2,8 @@
 
 Unlike the `codesense.ql.compile` route, the model writes the executable query
 script directly instead of first producing a structured intermediate form.
-The prompt deliberately stays project-vocabulary-free: codegen gets the query,
-operator contract and corpus size, while the planned route remains responsible
-for vocabulary-grounded statistical planning.
+The base prompt stays project-vocabulary-free. Ultra-codegen may additionally
+provide structured understanding; both routes share generation and repair.
 
 A script expresses things the intermediate form cannot: temporaries,
 conditionals and arbitrary composition -- which is why chapter 06 chose
@@ -15,11 +14,13 @@ Output must pass `codesense.ql.script`'s whitelist check before it runs.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Sequence
 
 from codesense.llm.config import LlmConfig
+from codesense.llm.schema import QueryUnderstandingResult
 
 __all__ = ["OPERATOR_SPEC", "PROMPT", "ScriptGenerator"]
 
@@ -129,6 +130,36 @@ _FENCE = re.compile(r"```(?:python)?\s*(.*?)```", re.S)
 _log = logging.getLogger(__name__)
 
 
+def _generation_prompt(
+    query: str,
+    project: str,
+    *,
+    symbols: int,
+    edges: int,
+    judge_enabled: bool,
+    understanding: QueryUnderstandingResult | None = None,
+) -> str:
+    """Keep plain codegen unchanged; reuse the same context during repair."""
+    prompt = PROMPT.format(
+        project=project,
+        query=query,
+        spec=OPERATOR_SPEC,
+        symbols=f"{symbols:,}",
+        edges=f"{edges:,}",
+        judging="enabled" if judge_enabled else "disabled",
+        candidate_limit=CODEGEN_CANDIDATE_LIMIT,
+    )
+    if understanding is not None:
+        payload = json.dumps(understanding.model_dump(mode="json"), ensure_ascii=False)
+        prompt += (
+            "\nStructured query understanding (advisory):\n"
+            "Use its terms, groups and relations as proposals, not mandatory intersections.\n"
+            "Keep the original query authoritative; result kinds are enforced by the caller.\n"
+            f"```json\n{payload}\n```\n"
+        )
+    return prompt
+
+
 class ScriptGenerator:
     """Have the model write the query script itself."""
 
@@ -145,20 +176,20 @@ class ScriptGenerator:
         symbols: int,
         edges: int,
         judge_enabled: bool = False,
+        understanding: QueryUnderstandingResult | None = None,
     ) -> str | None:
         """Generate a script without embedding the project vocabulary.
 
         ``vocabulary`` remains accepted for source compatibility with callers
         from before codegen stopped sending it to the model.
         """
-        prompt = PROMPT.format(
-            project=project,
-            query=query,
-            spec=OPERATOR_SPEC,
-            symbols=f"{symbols:,}",
-            edges=f"{edges:,}",
-            judging="enabled" if judge_enabled else "disabled",
-            candidate_limit=CODEGEN_CANDIDATE_LIMIT,
+        prompt = _generation_prompt(
+            query,
+            project,
+            symbols=symbols,
+            edges=edges,
+            judge_enabled=judge_enabled,
+            understanding=understanding,
         )
         content = self._ask(prompt)
         return _script_from_content(content)
@@ -173,16 +204,16 @@ class ScriptGenerator:
         symbols: int,
         edges: int,
         judge_enabled: bool = False,
+        understanding: QueryUnderstandingResult | None = None,
     ) -> str | None:
         """Ask for a full corrected script after a pre-execution failure."""
-        original_prompt = PROMPT.format(
-            project=project,
-            query=query,
-            spec=OPERATOR_SPEC,
-            symbols=f"{symbols:,}",
-            edges=f"{edges:,}",
-            judging="enabled" if judge_enabled else "disabled",
-            candidate_limit=CODEGEN_CANDIDATE_LIMIT,
+        original_prompt = _generation_prompt(
+            query,
+            project,
+            symbols=symbols,
+            edges=edges,
+            judge_enabled=judge_enabled,
+            understanding=understanding,
         )
         content = self._ask(
             REPAIR_PROMPT.format(

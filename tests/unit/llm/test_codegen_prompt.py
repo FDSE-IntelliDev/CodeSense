@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from codesense.llm.codegen import OPERATOR_SPEC, PROMPT, ScriptGenerator
+from codesense.llm.codegen import OPERATOR_SPEC, PROMPT, REPAIR_PROMPT, ScriptGenerator
 from codesense.llm.config import LlmConfig
+from codesense.llm.schema import QueryUnderstandingResult
 from codesense.ql import run_script
 from codesense.ql.context import EvalContext
 from codesense.ql.store import (
@@ -15,6 +18,84 @@ from codesense.ql.store import (
     InMemorySymbolStore,
 )
 from codesense.search import _namespace
+from tests.unit.test_search import planned_understanding
+
+
+def test_plain_codegen_prompt_is_unchanged_with_optional_context(monkeypatch):
+    prompts = []
+    monkeypatch.setattr(ScriptGenerator, "_ask", lambda self, prompt: prompts.append(prompt))
+    generator = ScriptGenerator(LlmConfig(api_key="test"))
+    generator.generate("alloc", "demo", symbols=1234, edges=20, understanding=None)
+    generator.repair(
+        "alloc", "demo", "bad", "missing ctx", symbols=1234, edges=20, understanding=None
+    )
+    expected = PROMPT.format(
+        project="demo",
+        query="alloc",
+        spec=OPERATOR_SPEC,
+        symbols="1,234",
+        edges="20",
+        judging="disabled",
+        candidate_limit=20,
+    )
+    assert prompts == [
+        expected,
+        REPAIR_PROMPT.format(original_prompt=expected, script="bad", diagnostic="missing ctx"),
+    ]
+
+
+def test_understanding_is_json_context_in_generate_and_repair(monkeypatch):
+    prompts = []
+    monkeypatch.setattr(ScriptGenerator, "_ask", lambda self, prompt: prompts.append(prompt))
+    payload = planned_understanding(target="file").model_dump(mode="json")
+    payload["units"][0]["concept"] = '分页 "请求"\n内容'
+    payload["units"][0]["terms"] = [
+        {
+            "value": value,
+            "source": source,
+            "weight": weight,
+            "related_query_terms": ["alloc"],
+            "reason": "测试扩展",
+        }
+        for value, source, weight in [
+            ("alloc", "literal", 1),
+            ("allocate", "synonym", 0.9),
+            ("pool", "derived", 0.8),
+        ]
+    ]
+    payload["relations"] = [
+        {
+            "source": {"kind": "unit", "unit": "allocation"},
+            "target": {"kind": "result", "unit": None},
+            "edges": ["references"],
+        }
+    ]
+    understanding = QueryUnderstandingResult.model_validate(payload)
+    generator = ScriptGenerator(LlmConfig(api_key="test"))
+    generator.generate(
+        "original query",
+        "demo",
+        (("never_send_vocab", 999),),
+        symbols=5,
+        edges=6,
+        understanding=understanding,
+    )
+    generator.repair(
+        "original query",
+        "demo",
+        "bad",
+        "missing ctx",
+        symbols=5,
+        edges=6,
+        understanding=understanding,
+    )
+    for prompt in prompts:
+        context, _ = json.JSONDecoder().raw_decode(prompt.split("```json\n", 1)[1])
+        assert context == payload
+        assert "Query: original query" in prompt and "never_send_vocab" not in prompt
+        assert "advisory" in prompt and "original query" in prompt
+        assert "answer = top(candidates, 20)" in prompt and "**write no imports**" in prompt
+    assert "Diagnostic: missing ctx" in prompts[1] and "Previous script:" in prompts[1]
 
 
 def test_codegen_generation_and_repair_always_request_top_twenty(monkeypatch) -> None:

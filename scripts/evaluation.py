@@ -15,6 +15,7 @@ from typing import Any, Protocol
 from codesense import Project
 from codesense.llm import LlmConfig
 from codesense.llm.codegen import CODEGEN_CANDIDATE_LIMIT
+from codesense.search import CODEGEN_ROUTES
 
 # Edit these values before running the evaluation. Parameters intentionally do
 # not come from a CLI, matching the other manual debugging scripts.
@@ -28,7 +29,7 @@ OUTPUT = str(_ROOT / "outputs/open_swe_traces/codesense-evaluation.json")
 # elsewhere on the machine; missing entries are cloned automatically.
 PROJECT_PATHS: dict[str, str] = {}
 
-ROUTES = ("lexical", "planned", "codegen")
+ROUTES = ("lexical", "planned", "codegen", "ultra-codegen")
 # ROUTES = ("lexical", "planned")
 # ROUTES = ["codegen"]
 SEARCH_LIMIT = 20
@@ -163,7 +164,7 @@ class _Viewer(Protocol):
 def main() -> int:
     """Load the benchmark, prepare repositories, search, score, and save."""
     cutoffs = normalise_metric_cutoffs(METRIC_CUTOFFS, limit=SEARCH_LIMIT)
-    if "codegen" in ROUTES and SEARCH_LIMIT > CODEGEN_CANDIDATE_LIMIT:
+    if any(route in CODEGEN_ROUTES for route in ROUTES) and SEARCH_LIMIT > CODEGEN_CANDIDATE_LIMIT:
         raise ValueError(f"codegen SEARCH_LIMIT must not exceed {CODEGEN_CANDIDATE_LIMIT}")
     records = _read_jsonl(Path(BENCHMARK).expanduser())
     selection = {
@@ -471,8 +472,11 @@ def _evaluate_query(
                     for hit, label in zip(result.hits, labels, strict=True)
                 ],
             }
+            understanding = getattr(result, "understanding", None)
+            if understanding is not None:
+                route_result["understanding"] = understanding
             supplementation = getattr(result, "supplementation", None)
-            if result.route == "codegen" and supplementation is not None:
+            if result.route in CODEGEN_ROUTES and supplementation is not None:
                 primary_hits = supplementation.primary_hits
                 primary_metrics, primary_labels = (
                     _score(
@@ -488,7 +492,7 @@ def _evaluate_query(
                 )
                 added_ids = set(supplementation.supplemented_symbol_ids)
                 route_result.update(
-                    retrieval_mode="codegen_with_lexical_backfill" if added_ids else "codegen",
+                    retrieval_mode=result.route + ("_with_lexical_backfill" if added_ids else ""),
                     primary={
                         "hits": [
                             {**_hit_dict(hit), "label": label}
@@ -505,7 +509,7 @@ def _evaluate_query(
                 )
                 for hit, saved in zip(result.hits, route_result["hits"], strict=True):
                     saved["source"] = (
-                        "lexical_backfill" if hit.symbol_id in added_ids else "codegen"
+                        "lexical_backfill" if hit.symbol_id in added_ids else result.route
                     )
             route_result["retrieval_stats"] = retrieval_stats(
                 result.hits,

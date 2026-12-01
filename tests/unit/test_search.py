@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import json
 from collections.abc import Sequence
 from dataclasses import replace
 
@@ -164,12 +165,12 @@ def test_public_search_defaults_to_twenty() -> None:
 
 
 @pytest.mark.parametrize("limit", [21, -1, True, 1.5, "1", None])
-def test_codegen_rejects_invalid_limit_before_llm(ctx, limit) -> None:
+def test_codegen_rejects_invalid_limit_before_llm(ctx, limit, codegen_route) -> None:
     with pytest.raises(ValueError, match="20"):
-        search("alloc", ctx, route="codegen", limit=limit, llm=Exploding(), trace=False)
+        search("alloc", ctx, route=codegen_route, limit=limit, llm=Exploding(), trace=False)
 
 
-def test_codegen_runtime_caps_candidates_at_twenty(ctx, monkeypatch) -> None:
+def test_codegen_runtime_caps_candidates_at_twenty(ctx, monkeypatch, codegen_route) -> None:
     from codesense.search import _codegen
 
     source = (
@@ -179,13 +180,17 @@ def test_codegen_runtime_caps_candidates_at_twenty(ctx, monkeypatch) -> None:
     monkeypatch.setattr("codesense.llm.ScriptGenerator.generate", lambda *a, **k: source)
     frag, _, _, _ = _codegen("unrelated", ctx, "", (), object(), None, False, False, 7, None)
     assert len(frag) == 20
-    assert len(search("unrelated", ctx, llm=object(), limit=7, trace=False)) == 7
-    assert not search("unrelated", ctx, llm=object(), limit=0, trace=False).hits
+    assert (
+        len(search("unrelated", ctx, route=codegen_route, llm=object(), limit=7, trace=False)) == 7
+    )
+    assert not search(
+        "unrelated", ctx, route=codegen_route, llm=object(), limit=0, trace=False
+    ).hits
 
 
 @pytest.mark.parametrize("lexical_count,expected", [(10, 10), (8, 8), (6, 6)])
 def test_codegen_backfill_preserves_primary_and_appends_lexical(
-    monkeypatch, lexical_count, expected
+    monkeypatch, lexical_count, expected, codegen_route
 ) -> None:
     ctx = make_file_target_context(())
     module = importlib.import_module("codesense.search")
@@ -199,18 +204,20 @@ def test_codegen_backfill_preserves_primary_and_appends_lexical(
         return lexical, "lexical script", [], ()
 
     monkeypatch.setattr(module, "_lexical", retrieve)
-    result = search("allocate", ctx, llm=object(), limit=10, target="method", trace=False)
+    result = search(
+        "allocate", ctx, route=codegen_route, llm=object(), limit=10, target="method", trace=False
+    )
     assert [h.symbol_id for h in result] == list(range(1, expected + 1))
     assert [h.rank for h in result] == list(range(1, expected + 1))
     assert result.hits[0].score == 0.1
     assert result.script == "original"
-    assert result.route == "codegen"
+    assert result.route == codegen_route
     assert len(calls) == 1 and calls[0][5] == ("method", "constructor")
     assert len(result.supplementation.primary_hits) == 6
     assert result.supplementation.supplemented_symbol_ids == tuple(range(7, expected + 1))
 
 
-def test_codegen_backfill_judges_only_new_candidates_once(monkeypatch) -> None:
+def test_codegen_backfill_judges_only_new_candidates_once(monkeypatch, codegen_route) -> None:
     class RejectTwo(CountingJudge):
         def judge(self, concept, items):
             verdicts = super().judge(concept, items)
@@ -228,14 +235,20 @@ def test_codegen_backfill_judges_only_new_candidates_once(monkeypatch) -> None:
     monkeypatch.setattr(
         module, "_lexical", lambda *a, **k: (scored_frag(ctx, [1.0] * 20), "", [], ())
     )
-    result = search("allocate", ctx, llm=object(), limit=10, judge=True, trace=False)
+    result = search(
+        "allocate", ctx, route=codegen_route, llm=object(), limit=10, judge=True, trace=False
+    )
     assert [h.symbol_id for h in result] == [1, 2, 3, 4, 5, 6, 9, 10]
     assert sorted(i.symbol_id for i in judge.items) == [7, 8, 9, 10]
     assert judge.concepts == ["allocate"]
 
 
 @pytest.mark.parametrize("full", [False, True])
-def test_codegen_backfill_failure_retains_primary_and_full_result_skips(monkeypatch, full) -> None:
+def test_codegen_backfill_failure_retains_primary_and_full_result_skips(
+    monkeypatch,
+    full,
+    codegen_route,
+) -> None:
     ctx = make_file_target_context(())
     module = importlib.import_module("codesense.search")
     monkeypatch.setattr(
@@ -250,9 +263,9 @@ def test_codegen_backfill_failure_retains_primary_and_full_result_skips(monkeypa
         raise RuntimeError("lexical failed")
 
     monkeypatch.setattr(module, "_lexical", fail)
-    result = search("allocate", ctx, llm=object(), limit=10, trace=False)
+    result = search("allocate", ctx, route=codegen_route, llm=object(), limit=10, trace=False)
     assert len(result) == (10 if full else 6)
-    assert result.route == "codegen" and result.script == "original"
+    assert result.route == codegen_route and result.script == "original"
     assert len(calls) == (0 if full else 1)
     assert result.supplementation.attempted is (not full)
     assert result.supplementation.error == (None if full else "RuntimeError: lexical failed")
@@ -379,9 +392,219 @@ def planned_understanding(*, target: object = (), concept: str = "") -> QueryUnd
     )
 
 
+@pytest.mark.parametrize("route", ["planned", "ultra-codegen"])
+def test_understand_query_shares_bounded_vocabulary_and_record(monkeypatch, route):
+    module = importlib.import_module("codesense.search")
+    calls, events = [], []
+    understood = planned_understanding(target="file")
+
+    def understand(self, query, project, vocabulary):
+        calls.append((query, project, vocabulary))
+        return understood
+
+    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", understand)
+    ticks = iter([10.0, 10.25])
+    monkeypatch.setattr(module.time, "perf_counter", lambda: next(ticks))
+    vocabulary = [(f"term{i}", 2) for i in range(1201)]
+    result, record = module._understand_query(
+        "find files",
+        "demo",
+        vocabulary,
+        object(),
+        lambda event, **fields: events.append((event, fields)),
+        route=route,
+    )
+    assert calls == [("find files", "demo", vocabulary[:1200])]
+    assert result is understood
+    assert record == {
+        "status": "completed",
+        "elapsed": 0.25,
+        "result": understood.model_dump(mode="json"),
+        "error": None,
+    }
+    assert json.loads(json.dumps(record))["result"]["targets"] == ["file"]
+    assert [event for event, _ in events] == [
+        f"{route}.understand.start",
+        f"{route}.understand.done",
+    ]
+    assert events[1][1]["terms"] == 1 and events[1][1]["elapsed"] == 0.25
+
+
+def test_understand_query_records_unusable_output(monkeypatch):
+    module = importlib.import_module("codesense.search")
+    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", lambda *args: None)
+    result, record = module._understand_query(
+        "q",
+        "",
+        (),
+        object(),
+        None,
+        route="ultra-codegen",
+    )
+    assert result is None and record["status"] == "failed"
+    assert record["result"] is None and record["elapsed"] >= 0
+    assert record["error"] == "query understanding returned no usable result"
+
+
 @pytest.fixture
 def ctx():  # type: ignore[no-untyped-def]
     return make_searchable_index().to_context()
+
+
+@pytest.fixture(params=["codegen", "ultra-codegen"])
+def codegen_route(request, monkeypatch):
+    if request.param == "ultra-codegen":
+        monkeypatch.setattr(
+            "codesense.llm.QueryUnderstanding.understand", lambda *args: planned_understanding()
+        )
+    return request.param
+
+
+@pytest.mark.parametrize(
+    "understand_state,valid,actual",
+    [
+        ("ok", True, "ultra-codegen"),
+        ("none", True, "codegen"),
+        ("raises", True, "codegen"),
+        ("none", False, "lexical"),
+        ("ok", False, "lexical"),
+    ],
+)
+def test_ultra_identity_context_and_fallback(ctx, monkeypatch, understand_state, valid, actual):
+    module = importlib.import_module("codesense.search")
+    clock, calls = [0.0], []
+    understood = planned_understanding()
+    source = (
+        'answer = eval_unit(QueryUnit("q", satisfiers='
+        '(LexicalSatisfier(terms=(Term("alloc"),)),)), ctx)'
+        if valid
+        else 'answer = intent(1 / 0, "criterion", ctx)'
+    )
+
+    def understand(*args):
+        calls.append("understand")
+        clock[0] += 5
+        if understand_state == "raises":
+            raise RuntimeError("understanding unavailable")
+        return understood if understand_state == "ok" else None
+
+    def generate(*args, **kwargs):
+        calls.append(("generate", kwargs.get("understanding")))
+        clock[0] += 2
+        return source
+
+    monkeypatch.setattr(module.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", understand)
+    monkeypatch.setattr("codesense.llm.ScriptGenerator.generate", generate)
+    monkeypatch.setattr(
+        "codesense.llm.ScriptGenerator.repair",
+        lambda *a, **k: pytest.fail("must not repair after execution"),
+    )
+    result = search("alloc", ctx, route="ultra-codegen", llm=object(), trace=False)
+    assert result.route == actual and result.hits and result.script == source
+    assert calls == ["understand", ("generate", understood if understand_state == "ok" else None)]
+    assert result.understanding["elapsed"] == 5 and result.elapsed == 7
+    assert result.understanding["status"] == ("completed" if understand_state == "ok" else "failed")
+    if understand_state != "ok":
+        assert result.understanding["error"]
+        assert any("ultra-codegen" in note and "codegen" in note for note in result.notes)
+    if not valid:
+        assert result.supplementation is None
+
+
+def test_ultra_without_llm_does_not_call_understanding_or_generation(ctx, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("no model call without LLM configuration")
+
+    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", unexpected)
+    monkeypatch.setattr("codesense.llm.ScriptGenerator.generate", unexpected)
+    result = search("alloc", ctx, route="ultra-codegen", trace=False)
+    assert result.route == "lexical" and result.hits and result.understanding is None
+
+
+@pytest.mark.parametrize(
+    "target,expected", [(None, {"file"}), ((), {"method", "class"}), ("method", {"method"})]
+)
+@pytest.mark.parametrize("failure", ["none", "static", "runtime", "empty"])
+def test_ultra_target_hint_survives_script_failure_and_caller_override(
+    ctx,
+    monkeypatch,
+    target,
+    expected,
+    failure,
+):
+    # An explicit empty target must also suppress the query-text file heuristic.
+    understood = planned_understanding(target="file")
+    if target == ():
+        understood = planned_understanding()
+    source = {
+        "none": 'answer = eval_unit(QueryUnit("q", satisfiers='
+        '(LexicalSatisfier(terms=(Term("alloc"),)),)), ctx)',
+        "static": 'answer = eval_unit("bad")',
+        "runtime": 'answer = intent(1 / 0, "criterion", ctx)',
+        "empty": 'answer = eval_unit(QueryUnit("none"), ctx)',
+    }[failure]
+    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", lambda *a: understood)
+    monkeypatch.setattr("codesense.llm.ScriptGenerator.generate", lambda *a, **k: source)
+    result = search(
+        "Find files containing alloc",
+        ctx,
+        route="ultra-codegen",
+        target=target,
+        llm=object(),
+        max_codegen_repairs=0,
+        trace=False,
+    )
+    assert result.hits and {hit.kind for hit in result.hits} == expected
+    assert result.route == ("ultra-codegen" if failure == "none" else "lexical")
+    assert result.understanding["result"]["targets"] == (["file"] if target != () else [])
+    assert result.script == source
+
+
+def test_ultra_static_repair_keeps_same_understanding(ctx, monkeypatch):
+    understood, calls = planned_understanding(), []
+    invalid = 'answer = eval_unit(QueryUnit("q", satisfiers=LexicalSatisfier(terms=Term("alloc"))))'
+
+    def generate(*args, **kwargs):
+        calls.append(kwargs["understanding"])
+        return invalid
+
+    def repair(self, query, project, script, diagnostic, **kwargs):
+        calls.append(kwargs["understanding"])
+        assert "ctx" in diagnostic and 'terms=(Term("alloc"),)' in script
+        return script[:-1] + ", ctx)"
+
+    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", lambda *a: understood)
+    monkeypatch.setattr("codesense.llm.ScriptGenerator.generate", generate)
+    monkeypatch.setattr("codesense.llm.ScriptGenerator.repair", repair)
+    result = search("alloc", ctx, route="ultra-codegen", llm=object(), trace=False)
+    assert result.route == "ultra-codegen" and result.hits
+    assert calls == [understood, understood]
+    assert any("attempts=2" in note for note in result.notes)
+
+
+def test_project_exposes_ultra_without_changing_plain_codegen(monkeypatch):
+    from codesense import Project
+
+    calls = []
+
+    def understand(*args):
+        calls.append("understand")
+        return planned_understanding()
+
+    monkeypatch.setattr("codesense.llm.QueryUnderstanding.understand", understand)
+    monkeypatch.setattr(
+        "codesense.llm.ScriptGenerator.generate",
+        lambda *a, **k: (
+            'answer = eval_unit(QueryUnit("q", satisfiers='
+            '(LexicalSatisfier(terms=(Term("alloc"),)),)), ctx)'
+        ),
+    )
+    project = Project(make_searchable_index(), llm=object())
+    plain = project.search("alloc", trace=False)
+    assert plain.route == "codegen" and plain.understanding is None and calls == []
+    ultra = project.search("alloc", route="ultra-codegen", trace=False)
+    assert ultra.route == "ultra-codegen" and ultra.hits and calls == ["understand"]
 
 
 class TestRouting:
@@ -477,7 +700,7 @@ class TestRouting:
         assert 'satisfiers=(LexicalSatisfier(terms=(Term("alloc"),)),)' in result.script
 
     def test_codegen_script_runs_real_intent_when_judging_is_enabled(
-        self, ctx, monkeypatch: pytest.MonkeyPatch
+        self, ctx, monkeypatch: pytest.MonkeyPatch, codegen_route
     ) -> None:  # type: ignore[no-untyped-def]
         judge = CountingJudge()
         ctx = replace(ctx, judge=judge)
@@ -491,7 +714,7 @@ class TestRouting:
             lambda *args, **kwargs: source,
         )
 
-        result = search("alloc", ctx, route="codegen", llm=object(), judge=True)
+        result = search("alloc", ctx, route=codegen_route, llm=object(), judge=True)
 
         assert result.hits
         assert judge.concepts == ["script criterion"]
@@ -775,7 +998,7 @@ class TestIntentFallback:
         assert any("fell back" in note for note in result.notes)
 
     def test_every_route_is_reachable(self) -> None:
-        assert set(ROUTES) == {"codegen", "planned", "lexical"}
+        assert set(ROUTES) == {"codegen", "planned", "lexical", "ultra-codegen"}
 
     def test_planned_route_executes_the_validated_spec(
         self, ctx, monkeypatch: pytest.MonkeyPatch

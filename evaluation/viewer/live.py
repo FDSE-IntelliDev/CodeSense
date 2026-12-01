@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
 
 from .runtime import runtime_script
+from .understanding import understanding_script
 
 __all__ = ["LiveEvaluationViewer", "LiveResultStore", "viewer_page"]
 
@@ -186,6 +187,7 @@ def viewer_page(*, connect: bool = True) -> str:
     </section><section id="summary"></section><section id="records"></section></main>
   <script>
     __RUNTIME_SCRIPT__
+    __UNDERSTANDING_SCRIPT__
     const seen = new Set();
     let routeOrder = [];
 
@@ -350,6 +352,7 @@ def viewer_page(*, connect: bool = True) -> str:
         (supplementation.error ? ' · ' + String(supplementation.error) : '')));
       if (routeResult.error) section.append(element('div', 'error', routeResult.error));
       appendRuntime(section, routeResult, routeName);
+      appendUnderstanding(section, routeResult.understanding);
       section.append(element('div', 'block-title', 'Query answer metrics'));
       renderMetrics(section, metrics);
       renderAtK(section, metrics, 'Query answer');
@@ -392,7 +395,9 @@ def viewer_page(*, connect: bool = True) -> str:
       card.append(answers);
       const routes = element('div', 'routes');
       const values = mapping(evaluation.routes);
-      const names = routeOrder.length ? routeOrder : Object.keys(values);
+      // Preserve configured order without hiding a new route in an SSE event
+      // or a report whose metadata still lists only the older strategies.
+      const names = [...new Set([...routeOrder, ...Object.keys(values)])];
       names.forEach(name => routes.append(renderRoute(evaluation, name, values[name])));
       card.append(routes);
       document.getElementById('records').append(card);
@@ -471,8 +476,10 @@ def viewer_page(*, connect: bool = True) -> str:
   </script>
 </body>
 </html>"""
-    return page.replace("__RUNTIME_SCRIPT__", runtime_script()).replace(
-        "__CONNECT__", str(connect).lower()
+    return (
+        page.replace("__RUNTIME_SCRIPT__", runtime_script())
+        .replace("__UNDERSTANDING_SCRIPT__", understanding_script())
+        .replace("__CONNECT__", str(connect).lower())
     )
 
 

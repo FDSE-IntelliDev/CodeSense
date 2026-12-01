@@ -150,6 +150,65 @@ console.log(JSON.stringify(['input_tokens','output_tokens','total_tokens','durat
     assert result == [0, 5, None, 0, None]
 
 
+@pytest.mark.parametrize("compare", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+def test_four_routes_render_understanding_as_safe_optional_details(compare, failed):
+    from evaluation.viewer.comparison import compare_snapshots, comparison_page
+    from evaluation.viewer.live import viewer_page
+    from evaluation.viewer.reports import normalise_evaluation_report
+    from tests.unit.evaluation.test_evaluation_compare_viewer import _case
+
+    case = _case("q")
+    base = case["evaluation"]["routes"].pop("search")
+    routes = ["lexical", "planned", "codegen", "ultra-codegen"]
+    case["evaluation"]["routes"] = {name: dict(base) for name in routes}
+    case["evaluation"]["routes"]["ultra-codegen"]["understanding"] = {
+        "status": "failed" if failed else "completed",
+        "elapsed": 5.0,
+        "result": None if failed else {"units": [], "criterion": "<script>unsafe</script>"},
+        "error": "<script>unavailable</script>" if failed else None,
+    }
+    snapshot = normalise_evaluation_report({"cases": [case], "config": {"routes": routes}})
+    if compare:
+        snapshot = compare_snapshots({"CodeSense": snapshot, "Other": snapshot})
+    page = comparison_page(connect=False) if compare else viewer_page(connect=False)
+    script = page.split("<script>", 1)[1].split("</script>", 1)[0]
+    tail = ("renderSnapshot" if compare else "applySnapshot") + "(" + json.dumps(snapshot) + ");"
+    tail += "console.log(JSON.stringify(roots.records));"
+    rendered = run_js(script, tail)
+    text = json.dumps(rendered, ensure_ascii=False)
+    assert all(route in text for route in routes)
+    assert "Query understanding" in text and ("failed" if failed else "completed") in text
+    assert ("unavailable" if failed else "unsafe") in text and '"tag": "script"' not in text
+
+
+def test_incremental_ultra_result_is_visible_with_older_route_metadata():
+    from evaluation.viewer.live import viewer_page
+
+    script = viewer_page(connect=False).split("<script>", 1)[1].split("</script>", 1)[0]
+    rendered = run_js(
+        script,
+        r"""
+applySnapshot({meta:{routes:['lexical','planned','codegen']},records:[]});
+renderRecord({key:'later',evaluation:{query:'find files',routes:{'ultra-codegen':{
+ actual_route:'codegen',route_fidelity:false,metrics:{file_recall:0.5},
+ script:'answer = top(candidates, 20)',
+ understanding:{status:'failed',elapsed:1,error:'schema failed',result:null},
+ hits:[{file:'A.java',name:'A',kind:'class'}]
+}}}});
+const panels=roots.records.children[0].children.find(node=>node.className==='routes').children;
+console.log(JSON.stringify({names:panels.map(panel=>panel.children[0].textContent),
+ ultra:panels.find(panel=>panel.children[0].textContent==='ultra-codegen')}));
+""",
+    )
+    assert rendered["names"] == ["lexical", "planned", "codegen", "ultra-codegen"]
+    text = json.dumps(rendered["ultra"], ensure_ascii=False)
+    assert all(
+        value in text for value in ("actual: codegen", "Query understanding", "schema failed")
+    )
+    assert "answer = top(candidates, 20)" in text and "A.java" in text
+
+
 @pytest.mark.parametrize("mode", ["single", "compare"])
 def test_render_error_restores_previous_dom_and_loaded_report_label(mode):
     from evaluation.viewer.page import unified_page

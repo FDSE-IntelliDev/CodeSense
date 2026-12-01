@@ -9,6 +9,7 @@ from pathlib import Path
 from .live import LiveEvaluationViewer
 from .reports import read_evaluation_report
 from .runtime import runtime_script
+from .understanding import understanding_script
 
 
 def _mapping(value: object) -> Mapping:
@@ -203,8 +204,10 @@ def _metric_gold_warnings(rows: list[dict]) -> list[str]:
 
 def comparison_page(*, connect: bool = True) -> str:
     """Return the static page; report strings enter the DOM only as text."""
-    return _PAGE.replace("__RUNTIME_SCRIPT__", runtime_script()).replace(
-        "__CONNECT__", str(connect).lower()
+    return (
+        _PAGE.replace("__RUNTIME_SCRIPT__", runtime_script())
+        .replace("__UNDERSTANDING_SCRIPT__", understanding_script())
+        .replace("__CONNECT__", str(connect).lower())
     )
 
 
@@ -253,6 +256,7 @@ details{margin:12px 0}summary{cursor:pointer;font-weight:600}
 <section id="reports"></section><div id="progress"></div><section id="records"></section>
 </main><script>
 __RUNTIME_SCRIPT__
+__UNDERSTANDING_SCRIPT__
 function obj(value){return value && typeof value==='object' && !Array.isArray(value)?value:{};}
 function list(value){return Array.isArray(value)?value:[];}
 function el(tag,cls,text){const node=document.createElement(tag);if(cls)node.className=cls;
@@ -361,6 +365,7 @@ function details(row){
    script.append(el('pre','',result.script));outer.append(script);}
  if(list(result.notes).length)outer.append(el('pre','',result.notes.join('\n')));
  runtimeDetails(outer,result);
+ appendUnderstanding(outer,result.understanding);
  return outer;
 }
 function renderRecord(record){

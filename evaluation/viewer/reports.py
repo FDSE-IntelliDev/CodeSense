@@ -76,6 +76,20 @@ def normalise_evaluation_report(raw: object) -> dict[str, object]:
                 }
             )
 
+    # Config is an ordering hint, not an allowlist: older metadata must not
+    # hide newly added strategies from the catalog or single-report renderer.
+    declared = meta["routes"]
+    routes = (
+        dict.fromkeys(name for name in declared if isinstance(name, str))
+        if isinstance(declared, list)
+        else {}
+    )
+    for record in records:
+        actual = record["evaluation"].get("routes")
+        if isinstance(actual, Mapping):
+            routes.update(dict.fromkeys(actual))
+    meta["routes"] = list(routes)
+
     return {
         "meta": meta,
         "records": records,
