@@ -41,7 +41,9 @@ def test_default_provider_model_and_budget_are_injected(tmp_path, monkeypatch):
     assert observed["limit"] == 20
     assert observed["cutoffs"] == (1, 5, 10, 20)
     assert str(observed["projects"]).endswith("/evaluation/claude/projects")
-    assert str(observed["output"]).endswith("/evaluation/claude/outputs/claude-evaluation.json")
+    assert str(observed["output"]).endswith(
+        "/evaluation/claude/outputs/claude-evaluation-taskflow.json"
+    )
 
 
 def test_manual_values_are_forwarded_from_any_working_directory(tmp_path, monkeypatch):

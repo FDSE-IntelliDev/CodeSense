@@ -1472,6 +1472,9 @@ def test_viewer_startup_and_publish_failures_do_not_stop_the_report(
     monkeypatch.setattr(module, "OUTPUT", str(output))
     monkeypatch.setattr(module, "PROJECT_PATHS", {"owner/repo": str(project_root)})
     monkeypatch.setattr(module, "ROUTES", ("lexical",))
+    # This temporary benchmark must not inherit manually selected retry queries.
+    monkeypatch.setattr(module, "RUN_ONLY", False)
+    monkeypatch.setattr(module, "START_FROM", False)
     monkeypatch.setattr(module, "_llm", lambda: None)
     monkeypatch.setattr(module, "_open_project", lambda *_args, **_kwargs: Project())
     monkeypatch.setattr(module, "_start_viewer", lambda _meta: viewer)

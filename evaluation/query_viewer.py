@@ -23,7 +23,7 @@ __all__ = [
 INPUT = (
     Path(__file__).resolve().parents[1]
     / "outputs"
-    / "open_swe_traces"
+    / "taskflow_python"
     / "codesense-task-query.jsonl"
 )
 PORT = 8766

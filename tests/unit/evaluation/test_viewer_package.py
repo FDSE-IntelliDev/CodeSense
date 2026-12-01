@@ -48,7 +48,7 @@ def test_benchmark_viewer_keeps_independent_repository_relative_default():
     from evaluation.query_viewer import INPUT, QueryFileViewer
 
     root = Path(__file__).resolve().parents[3]
-    assert root / "outputs" / "open_swe_traces" / "codesense-task-query.jsonl" == INPUT
+    assert root / "outputs" / "taskflow_python" / "codesense-task-query.jsonl" == INPUT
     assert callable(QueryFileViewer.start)
 
 

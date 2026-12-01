@@ -20,10 +20,11 @@ from codesense.search import CODEGEN_ROUTES
 # Edit these values before running the evaluation. Parameters intentionally do
 # not come from a CLI, matching the other manual debugging scripts.
 _ROOT = Path(__file__).resolve().parents[1]
-BENCHMARK = str(_ROOT / "outputs/open_swe_traces/codesense-task-query.jsonl")
+BENCHMARK = str(_ROOT / "outputs/taskflow_python/codesense-task-query.jsonl")
 PROJECTS_DIR = str(_ROOT / "evaluation/projects")
 INDEXES_DIR = f"{PROJECTS_DIR}/.indexes"
-OUTPUT = str(_ROOT / "outputs/open_swe_traces/codesense-evaluation.json")
+# Keep the completed first-pass report intact when retrying checkout failures.
+OUTPUT = str(_ROOT / "outputs/taskflow_python/codesense-evaluation-retry.json")
 
 # This mapping wins over PROJECTS_DIR. Use it for repositories already present
 # elsewhere on the machine; missing entries are cloned automatically.
@@ -37,8 +38,15 @@ METRIC_CUTOFFS = (1, 5, 10, 20)
 QUERY_LIMIT = 0
 # Optional benchmark slicing. ``RUN_ONLY`` takes precedence when both modes
 # are enabled; identifiers are matched against each record's ``query_id``.
-RUN_ONLY = False
-QUERY_LIST: list[str] = []
+RUN_ONLY = True
+# These five queries failed repository cloning in the first-pass report.
+QUERY_LIST: list[str] = [
+    "taskflow:terra:1:instance_internetarchive__openlibrary-123e6e5e1c85b9c07d1e98f70bfc480bc8016890-v2733ff199fb72f0d033a30dc62cb0a4742e3a7f4:task:0",
+    "taskflow:terra:1:instance_internetarchive__openlibrary-123e6e5e1c85b9c07d1e98f70bfc480bc8016890-v2733ff199fb72f0d033a30dc62cb0a4742e3a7f4:task:2",
+    "taskflow:terra:3:instance_ansible__ansible-395e5e20fab9cad517243372fa3c3c5d9e09ab2a-v7eee2454f617569fd6889f2211f75bc02a35f9f8:task:0",
+    "taskflow:terra:3:instance_internetarchive__openlibrary-1be7de788a444f6255e89c10ef6aa608550604a8-v29f82c9cf21d57b242f8d8b0e541525d259e2d63:task:0",
+    "taskflow:terra:3:instance_internetarchive__openlibrary-1be7de788a444f6255e89c10ef6aa608550604a8-v29f82c9cf21d57b242f8d8b0e541525d259e2d63:task:1",
+]
 START_FROM = False
 START_ID = ""
 INCLUDE_TEST_FILES = False
