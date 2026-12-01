@@ -5,6 +5,7 @@ import json
 import pytest
 
 from evaluation.models import ToolCall, TraceCase, TraceEvent
+from evaluation.task_context import TraceContext, parse_context, select_context
 from evaluation.task_segmentation import build_segmentation_prompt, parse_task_segments
 
 
@@ -70,6 +71,7 @@ def test_segments_accept_sparse_events_and_sort_by_first_search() -> None:
         "Locate pool behavior",
     ]
     assert parsed.segments[0].event_ids == (2, 3, 4, 5, 6)
+    assert [segment.first_search_event_index for segment in parsed.segments] == [3, 8]
     assert parsed.skip_reasons == ()
 
 
@@ -108,6 +110,8 @@ def test_segments_disambiguate_same_event_by_tool_call_id() -> None:
                 20,
                 "assistant",
                 "",
+                tool_name="rg",
+                tool_input="rg queue src/main/java",
                 tool_calls=(
                     ToolCall("queue", "rg", "rg queue src/main/java"),
                     ToolCall("pool", "rg", "rg pool src/main/java"),
@@ -128,6 +132,25 @@ def test_segments_disambiguate_same_event_by_tool_call_id() -> None:
 
     assert len(parsed.segments) == 2
     assert parsed.skip_reasons == ()
+    queue, pool = parsed.segments
+    assert queue.first_search_event_index == pool.first_search_event_index == 20
+    trace = TraceContext(case)
+    queue_text = trace.render(queue, 20).during_and_after
+    assert "id=queue" in queue_text[20]
+    assert "id=pool" not in queue_text[20]
+    assert set(queue_text) == {20, 21}
+    pool_text = trace.render(pool, 20).during_and_after
+    assert "rg pool" in pool_text[20]
+    assert "rg queue" not in pool_text[20]
+    entries, _ = parse_context(
+        {
+            "actions": [{"text": "Looked for the queue", "event_ids": [20]}],
+            "findings": [{"text": "Found the queue definition", "event_ids": [21]}],
+        },
+        0,
+        set(queue_text),
+    )
+    assert select_context(entries, 20, 1000) == ([], "", 2)
 
 
 def test_segments_reject_ambiguous_multiple_calls_without_result_ids() -> None:
@@ -158,3 +181,42 @@ def test_segments_reject_ambiguous_multiple_calls_without_result_ids() -> None:
 
     assert parsed.segments == ()
     assert parsed.skip_reasons == ("ambiguous_tool_result",)
+
+
+def test_render_slice_keeps_agent_explanations_before_the_search() -> None:
+    case = TraceCase(
+        "acme/project",
+        "java",
+        "issue",
+        "run",
+        "Queue stalls on configuration changes.",
+        "base",
+        (
+            TraceEvent(0, "assistant", "Separate commentary"),
+            TraceEvent(
+                1,
+                "assistant",
+                "Agent message",
+                tool_calls=(ToolCall("think", "think", '{"thought":"An explicit observation"}'),),
+            ),
+            TraceEvent(2, "assistant", "", "rg", "rg queue"),
+            TraceEvent(3, "tool", "", tool_output="Queue.java"),
+        ),
+        {
+            "trajectory": [
+                {"role": "assistant"},
+                {"role": "assistant", "reasoning_content": "Recorded reasoning"},
+                {"role": "assistant", "reasoning_content": "Search-time reasoning"},
+                {"role": "tool"},
+            ]
+        },
+    )
+    parsed = parse_task_segments(
+        case, _raw({"event_ids": [0, 1, 2, 3], "summary": "Locate queue behavior"})
+    )
+    rendered = TraceContext(case).render(parsed.segments[0], 2)
+    assert "Separate commentary" in rendered.before_search[0]
+    assert "Agent message" in rendered.before_search[1]
+    assert "Recorded reasoning" in rendered.before_search[1]
+    assert "An explicit observation" in rendered.before_search[1]
+    assert "Search-time reasoning" in rendered.during_and_after[2]

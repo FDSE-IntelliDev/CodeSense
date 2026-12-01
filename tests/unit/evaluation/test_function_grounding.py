@@ -142,3 +142,21 @@ def test_class_grounding_rejects_missing_or_external_paths(tmp_path: Path) -> No
 
     assert grounder.classes_in_range("src/main/java/Missing.java", 1, 2) == ()
     assert grounder.existing_classes("../Outside.java", ("Outside",)) == ()
+
+
+def test_python_grounder_resolves_qualified_methods(tmp_path: Path) -> None:
+    file = "config.py"
+    (tmp_path / file).write_text(
+        "class Loader:\n    def load(self):\n        pass\n\n"
+        "class Fallback:\n    def load(self):\n        pass\n\n"
+        "async def refresh():\n    pass\n",
+        encoding="utf-8",
+    )
+    grounder = FunctionGrounder(tmp_path, language="python")
+    assert grounder.functions_in_range(file, 2, 7) == ("Loader.load", "Fallback.load")
+    assert grounder.functions_in_range(file, 3, 3) == ("Loader.load",)
+    assert grounder.classes_in_range(file, 1, 1) == ("Loader",)
+    assert grounder.classes_in_range(file, 2, 3) == ()
+    assert grounder.existing_functions(
+        file, ["load", "Loader.load", "refresh()", "Missing.refresh", "added_later"]
+    ) == ("Loader.load", "refresh")

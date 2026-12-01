@@ -446,3 +446,236 @@ def test_run_cases_without_commit_and_dry_run_never_resolve_repo(
     )
 
     assert received_grounders == [None]
+
+
+def test_open_swe_mining_writes_final_query_directly(tmp_path: Path, monkeypatch) -> None:
+    module = _load_script()
+    from codesense.llm import LlmConfig
+    from evaluation import query_mining
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    java = "Feature.java"
+    (repo / java).write_text("class Feature {\n    void applyPolicy() {}\n}\n")
+    input_path = tmp_path / "traces.jsonl"
+    input_path.write_text(
+        json.dumps(
+            {
+                "repo": "owner/repo",
+                "language": "java",
+                "instance_id": "issue-1",
+                "trajectory_id": "trace-1",
+                "base_commit": "base",
+                "resolved": 1,
+                "trajectory": [
+                    {
+                        "role": "user",
+                        "content": "Settings and default policies can disagree on startup.",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_call",
+                                "name": "rg",
+                                "arguments": {"pattern": "policy", "path": "."},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "name": "rg", "content": java},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_call",
+                                "name": "view",
+                                "arguments": {"path": java, "view_range": [2, 2]},
+                            }
+                        ],
+                    },
+                    {"role": "tool", "name": "view", "content": "    void applyPolicy() {}"},
+                    {
+                        "role": "assistant",
+                        "content": "Feature.java applyPolicy determines the defaults.",
+                    },
+                ],
+            }
+        )
+        + "\n"
+    )
+    responses = iter(
+        [
+            {"tasks": [{"event_ids": [1, 2], "summary": "Determine policy application"}]},
+            {
+                "task_index": 0,
+                "status": "valid",
+                "query": "How default policies affect startup settings",
+                "reason": "The issue identifies startup and policy consistency.",
+                "anchor_terms": ["policy"],
+                "semantic_constraints": ["ties defaults to startup"],
+                "query_basis_event_ids": [],
+                "actions": [],
+                "findings": [],
+            },
+        ]
+    )
+    monkeypatch.setattr(module, "resolve_pinned_repo", lambda *args, **kwargs: repo)
+    monkeypatch.setattr(LlmConfig, "load", lambda **kwargs: object())
+    monkeypatch.setattr(
+        query_mining,
+        "OpenAIQueryGenerator",
+        lambda config: SimpleNamespace(generate=lambda prompt: json.dumps(next(responses))),
+    )
+    output_path = tmp_path / "queries.jsonl"
+    monkeypatch.setattr(module, "SOURCE", "open-swe")
+    monkeypatch.setattr(module, "TASKFLOW_OUTPUT", str(tmp_path / "taskflow.jsonl"))
+    monkeypatch.setattr(module, "OPEN_SWE_INPUT", str(input_path))
+    monkeypatch.setattr(module, "OPEN_SWE_OUTPUT", str(output_path))
+
+    assert module.main() == 0
+    assert not hasattr(module, "RUN_MODE")
+    assert not hasattr(module, "OPEN_SWE_REVIEW_OUTPUT")
+    row = json.loads(output_path.read_text())
+    assert row["query_id"] == "trace-1:task:0"
+    assert row["strategy"] == "trace-task-sequential"
+    assert row["answer"][0]["file"] == java
+    assert row["answer"][0]["functions"] == ["applyPolicy"]
+    assert row["provenance"]["first_search_event_index"] == 1
+
+
+def test_manual_taskflow_settings_apply_issue_limit_before_mining(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from evaluation.trace_adapters import taskflow
+
+    module = _load_script()
+    cases = [SimpleNamespace(instance_id=f"issue-{index}") for index in range(4)]
+    prepared = tmp_path / "prepared.jsonl"
+    prepared.touch()
+    queries = tmp_path / "queries.jsonl"
+    observed = {}
+
+    def read_prepared(path):
+        assert path == prepared
+        yield from cases
+
+    def mine(selected, generator, output, **kwargs):
+        assert generator is None
+        assert output == queries
+        assert kwargs["limit"] == 0
+        assert kwargs["query_mode"] == "sequential"
+        assert kwargs["evidence_prompt_version"] == module.EVIDENCE_PROMPT_VERSION
+        assert kwargs["max_task_context_chars"] == module.MAX_TASK_CONTEXT_CHARS
+        assert kwargs["followup_assistant_messages"] == module.FOLLOWUP_ASSISTANT_MESSAGES
+        observed["ids"] = [case.instance_id for case in selected]
+        return {"processed_traces": len(observed["ids"])}
+
+    monkeypatch.setattr(taskflow, "iter_prepared_taskflow_cases", read_prepared)
+    monkeypatch.setattr(module, "_run_cases", mine)
+    settings = {
+        "SOURCE": "taskflow",
+        "TASKFLOW_INPUT": str(prepared),
+        "TASKFLOW_MAX_ISSUES": 2,
+        "TASKFLOW_OUTPUT": str(queries),
+        "DRY_RUN": True,
+    }
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT)])
+    for key, value in settings.items():
+        monkeypatch.setattr(module, key, value, raising=False)
+    assert module.main() == 0
+    assert observed["ids"] == ["issue-0", "issue-1"]
+
+
+def test_open_swe_default_uses_sequential_output_and_pinned_baseline(tmp_path, monkeypatch) -> None:
+    from evaluation.trace_adapters import open_swe_traces
+
+    module = _load_script()
+    source = tmp_path / "open-swe.jsonl"
+    source.touch()
+    queries = tmp_path / "queries.jsonl"
+    baseline = tmp_path / "open-swe-cache"
+    case = SimpleNamespace(instance_id="issue-1")
+    monkeypatch.setattr(open_swe_traces, "iter_jsonl", lambda path: iter([case]))
+
+    def mine(selected, generator, output, **kwargs):
+        assert list(selected) == [case]
+        assert output == queries
+        assert generator is None
+        assert kwargs["query_mode"] == "sequential"
+        assert kwargs["pinned_resolver"].keywords["projects_dir"] == baseline
+        return {"processed_traces": 1}
+
+    monkeypatch.setattr(module, "_run_cases", mine)
+    monkeypatch.setattr(module, "SOURCE", "open-swe")
+    monkeypatch.setattr(module, "TASKFLOW_OUTPUT", str(tmp_path / "taskflow.jsonl"))
+    monkeypatch.setattr(module, "OPEN_SWE_INPUT", str(source))
+    monkeypatch.setattr(module, "OPEN_SWE_OUTPUT", str(queries))
+    monkeypatch.setattr(module, "OPEN_SWE_BASELINE_DIR", str(baseline))
+    monkeypatch.setattr(module, "DRY_RUN", True)
+    assert module.main() == 0
+
+
+def test_failed_mining_keeps_existing_query_file(tmp_path: Path, monkeypatch) -> None:
+    module = _load_script()
+    output = tmp_path / "queries.jsonl"
+    previous = '{"query_id":"previous"}\n'
+    output.write_text(previous)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("generator interrupted")
+
+    monkeypatch.setattr(module, "mine_queries", fail)
+    with pytest.raises(RuntimeError, match="generator interrupted"):
+        module._run_cases(
+            (object(),),
+            object(),
+            output,
+            limit=0,
+            prompt_version="fixture",
+            dry_run=False,
+        )
+
+    assert output.read_text() == previous
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_sequential_summary_counts_extraction_pairs_once(tmp_path, monkeypatch):
+    from evaluation.query_mining import MiningBatch
+
+    module = _load_script()
+    case = SimpleNamespace(
+        repo="org/repo",
+        base_commit="base",
+        instance_id="issue",
+        trajectory_id="trace",
+        language="python",
+    )
+    batch = MiningBatch(
+        (),
+        ("no_task_gold",),
+        3,
+        0,
+        segmentation_calls=1,
+        compound_result_calls=2,
+        evidence_stats={"llm_calls": 5, "parsed_events": 9, "cache_hits": 12},
+        task_diagnostics=({"task_index": 0, "skip_reason": "no_later_usage"},),
+        episode_diagnostics=({"event_id": 1, "status": "no_valid_candidates"},),
+    )
+    monkeypatch.setattr(module, "mine_task_queries", lambda *a, **kw: batch)
+    monkeypatch.setattr(module, "_grounding_for_case", lambda *a, **kw: (None, object()))
+    summary = module._run_cases(
+        (case,),
+        object(),
+        tmp_path / "queries.jsonl",
+        limit=0,
+        prompt_version="fixture",
+        dry_run=False,
+        mode="task",
+        query_mode="sequential",
+    )
+    assert summary["model_calls"]["compound_result_extraction"] == 2
+    assert summary["model_calls"]["usage_extraction"] == 3
+    assert sum(summary["model_calls"].values()) == 6
+    assert summary["evidence_stats"]["cache_hits"] == 12
+    assert summary["traces"][0]["task_diagnostics"] == batch.task_diagnostics
+    assert summary["traces"][0]["episode_diagnostics"] == batch.episode_diagnostics

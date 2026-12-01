@@ -247,7 +247,7 @@ def _content_text(content: object) -> str:
             if isinstance(value, str):
                 parts.append(value)
         return "\n".join(parts)
-    return _as_text(content)
+    return _json_text(content) or ""
 
 
 def _base_commit(record: Mapping[str, object]) -> str | None:

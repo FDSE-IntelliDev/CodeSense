@@ -13,7 +13,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-__all__ = ["DEFAULT_PROJECTS_DIR", "resolve_repo"]
+__all__ = ["DEFAULT_PROJECTS_DIR", "resolve_pinned_repo", "resolve_repo"]
 
 #: Repository root is the parent of this package directory.
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -64,4 +64,54 @@ def resolve_repo(
         run(["git", "clone", "--depth", "1", url, str(target)], check=True)
     if not target.is_dir():
         raise RuntimeError(f"git clone did not create {target}")
+    return target.resolve()
+
+
+def resolve_pinned_repo(
+    repo: str, base_commit: str, projects_dir: Path = DEFAULT_PROJECTS_DIR / "taskflow"
+) -> Path:
+    """Fetch one revision into an isolated, verified worktree."""
+    from tempfile import TemporaryDirectory
+
+    if not _REPOSITORY.fullmatch(repo) or not re.fullmatch(r"[0-9a-fA-F]{40}", base_commit):
+        raise ValueError("expected an owner/repo name and a full commit hash")
+    projects_dir.mkdir(parents=True, exist_ok=True)
+    target = projects_dir / f"{repo.replace('/', '__')}__{base_commit}"
+
+    def git(root: Path, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def verify(root: Path) -> None:
+        if (
+            root.is_symlink()
+            or not (root / ".git").is_dir()
+            or git(root, "rev-parse", "HEAD") != base_commit.lower()
+            or git(root, "status", "--porcelain", "--untracked-files=all")
+        ):
+            raise ValueError(f"checkout does not match clean baseline {repo}@{base_commit}")
+
+    if not target.exists():
+        # Publish only after checkout and verification, so failed fetches remain retryable.
+        with TemporaryDirectory(prefix=".fetch-", dir=projects_dir) as staging:
+            worktree = Path(staging) / "checkout"
+            worktree.mkdir()
+            git(worktree, "init", "--quiet")
+            git(
+                worktree,
+                "fetch",
+                "--quiet",
+                "--depth=1",
+                f"https://github.com/{repo}.git",
+                base_commit,
+            )
+            git(worktree, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+            verify(worktree)
+            try:
+                worktree.rename(target)
+            except OSError:
+                if not target.exists():
+                    raise
+    verify(target)
     return target.resolve()

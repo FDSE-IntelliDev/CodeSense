@@ -1,3 +1,5 @@
+import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1075,3 +1077,245 @@ def test_exact_duplicate_episodes_keep_the_later_search() -> None:
 
     assert [episode.episode.anchor_event for episode in batch.episodes] == [4]
     assert "duplicate_episode" in batch.skip_reasons
+
+
+def test_whitelisted_shell_actions_preserve_evidence_kind() -> None:
+    from evaluation.trace_commands import SourceAction, parse_source_actions
+
+    def parse(command: str) -> tuple[SourceAction, ...]:
+        return parse_source_actions(command, workspace_root="/app", cwd="/app")
+
+    assert parse("cd /app && nl -ba pkg/config.py | sed -n '10,30p'") == (
+        SourceAction("read_range", ("pkg/config.py",), (10, 30), numbered=True),
+    )
+    assert parse("grep -n loader pkg/config.py | head -n 20") == (
+        SourceAction("search", ("pkg/config.py",)),
+    )
+    assert parse("cd pkg && git grep -n loader -- config.py") == (
+        SourceAction("search", ("pkg/config.py",), cwd="pkg"),
+    )
+    assert parse("head -n 4 pkg/config.py") == (
+        SourceAction("read_range", ("pkg/config.py",), (1, 4)),
+    )
+    assert parse("cat pkg/config.py") == (SourceAction("read_file", ("pkg/config.py",)),)
+    for command in ("find . -name '*.py'", "rg --files", "ls pkg"):
+        assert parse(command)[0].kind == "enumerate"
+    for command in (
+        "cat ../outside.py",
+        "cat /app-other/config.py",
+        "cd /tmp && rg loader config.py",
+        "cat $FILE",
+        "cat pkg/config.py > output",
+        "find . -exec cat {} +",
+        "find . -delete",
+        "rg loader . ; cat pkg/config.py",
+    ):
+        assert parse(command) == (), command
+
+
+def test_python_results_require_clear_ownership_and_successful_reads(tmp_path: Path) -> None:
+    file = "pkg/config.py"
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / file).write_text("class Loader:\n    def load(self):\n        pass\n")
+
+    def shell(index: int, command: str) -> TraceEvent:
+        return TraceEvent(index, "assistant", "", "bash", command)
+
+    def result(index: int, output: str) -> TraceEvent:
+        return TraceEvent(index, "tool", "", tool_output=output)
+
+    def supervise(output: str, read: str, *, issued_edit: bool = False):
+        events = [
+            shell(0, "cd pkg && rg -n loader config.py"),
+            result(1, output),
+        ]
+        if issued_edit:
+            events.append(TraceEvent(2, "assistant", "", "edit", '{"path":"pkg/config.py"}'))
+        events.extend(
+            [
+                shell(3, "cd pkg && nl -ba config.py | sed -n '1,2p'"),
+                result(4, read),
+                TraceEvent(
+                    5,
+                    "assistant",
+                    "The Loader class in pkg/config.py uses Loader.load to populate config.",
+                ),
+            ]
+        )
+        case = TraceCase(
+            "org/project",
+            "python",
+            "issue",
+            "run",
+            "report loader",
+            "base",
+            tuple(events),
+            {"workspace_root": "/app"},
+        )
+        return supervise_search_episodes(
+            case, grounder=FunctionGrounder(tmp_path, language="python")
+        )
+
+    good = supervise("1:class Loader:", "1 class Loader:\n2     def load(self):")
+    assert good.episodes[0].answer == (CodeLocation(file, ("Loader.load",), ("Loader",)),)
+    for output in ("", "No matches found", "/other/config.py:1:hit", "mixed\n1:class Loader:"):
+        assert not supervise(output, "1 class Loader:").episodes
+    failed_read = supervise("1:class Loader:", "sed: config.py: No such file")
+    assert failed_read.episodes[0].answer == (CodeLocation(file, ()),)
+    assert [item.kind for item in failed_read.episodes[0].usage_evidence] == ["referenced"]
+    after_edit = supervise(
+        "1:class Loader:", "1 class Loader:\n2     def load(self):", issued_edit=True
+    )
+    assert after_edit.episodes[0].answer == (CodeLocation(file, ()),)
+
+
+def test_python_slice_requires_selected_results_and_does_not_reward_wide_rereads(
+    tmp_path: Path,
+) -> None:
+    from evaluation.models import SearchTaskSegment
+    from evaluation.task_supervision import supervise_search_task
+
+    file = "config.py"
+    source = "def load():\n    return 1\n\ndef fallback():\n    return 2\n"
+    (tmp_path / file).write_text(source)
+    grounder = FunctionGrounder(tmp_path, language="python")
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "run",
+        "Load config",
+        "base",
+        (
+            TraceEvent(0, "assistant", "", "bash", "rg -n load config.py"),
+            TraceEvent(1, "tool", "", tool_output="1:def load():"),
+            TraceEvent(2, "assistant", "", "bash", "head -n 5 config.py"),
+            TraceEvent(3, "tool", "", tool_output=source),
+            TraceEvent(4, "assistant", "", "bash", "head -n 5 config.py"),
+            TraceEvent(5, "tool", "", tool_output=source),
+            TraceEvent(6, "assistant", "load() in config.py resolves the configured default."),
+        ),
+        {"workspace_root": "/app"},
+    )
+    missing = supervise_search_task(
+        case, SearchTaskSegment((0, 1, 2, 6), "Investigate load"), grounder=grounder
+    )
+    assert missing.answer == (CodeLocation(file, ()),)
+    assert all(item.kind != "opened" for item in missing.usage_evidence)
+    wide = supervise_search_task(
+        case, SearchTaskSegment((0, 1, 2, 3, 4, 5), "Investigate defaults"), grounder=grounder
+    )
+    assert wide.answer == (CodeLocation(file, ()),)
+    with_use = supervise_search_task(
+        case, SearchTaskSegment(tuple(range(7)), "Investigate load"), grounder=grounder
+    )
+    assert with_use.answer == (CodeLocation(file, ("load",)),)
+
+    changed = TraceEvent(3, "tool", "", tool_output=source.replace("load()", "replacement()"))
+    shifted = replace(case, events=(*case.events[:3], changed, *case.events[4:]))
+    unmatched = supervise_search_task(
+        shifted, SearchTaskSegment((0, 1, 2, 3, 6), "Investigate load"), grounder=grounder
+    )
+    assert unmatched.answer == (CodeLocation(file, ()),)
+
+
+def test_python_trace_answer_requires_reference_paths_and_baseline_symbols(tmp_path: Path) -> None:
+    file = "src/config.py"
+    (tmp_path / "src").mkdir()
+    (tmp_path / file).write_text("def load(): pass\ndef fallback(): pass\n")
+    grounder = FunctionGrounder(tmp_path, language="python")
+
+    def answer(message: str):
+        event = TraceEvent(1, "assistant", "", "finish", json.dumps({"message": message}))
+        case = TraceCase(
+            "org/repo",
+            "python",
+            "issue",
+            "run",
+            "Load config",
+            "base",
+            (event,),
+            {"workspace_root": "/app"},
+            (CodeLocation(file, ()),),
+        )
+        return extract_trace_answer(case, grounder=grounder)
+
+    assert answer("Changed load() in tests/config.py.") == ()
+    assert answer("Changed config.py; fallback() was unchanged.") == (CodeLocation(file, ()),)
+    assert answer("Updated /app/src/config.py load() and added new_loader().") == (
+        CodeLocation(file, ("load",)),
+    )
+
+
+def test_compound_results_require_a_path_supported_by_the_paired_output(tmp_path) -> None:
+    from evaluation.trace_search import ground_compound_candidates
+
+    for directory in ("a", "b"):
+        root = tmp_path / "pkg" / directory
+        root.mkdir(parents=True)
+        (root / "loader.py").write_text("def entry():\n    return 1\n")
+    grounder = FunctionGrounder(tmp_path, language="python")
+    action = TraceEvent(1, "assistant", "", "bash", "cd /app && grep -Rn entry pkg")
+    result = TraceEvent(2, "tool", "", tool_output="pkg/a/loader.py:1:def entry():")
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "trace",
+        "Improve startup",
+        "base",
+        (action, result),
+        {"workspace_root": "/app"},
+    )
+    episode = find_search_episodes(case.events, case=case).episodes[0]
+    candidates = ground_compound_candidates(
+        case,
+        episode,
+        result,
+        (CodeLocation("pkg/a/loader.py", ("entry",)), CodeLocation("pkg/b/loader.py", ("entry",))),
+        grounder,
+    )
+    assert [candidate.file for candidate in candidates] == ["pkg/a/loader.py"]
+
+    scoped = replace(
+        action, tool_input="cd /app/pkg/a && grep -n entry loader.py 2>/dev/null | head -100"
+    )
+    numbered = replace(result, tool_output="1:def entry():")
+    episode = find_search_episodes((scoped, numbered), case=case).episodes[0]
+    locations = (CodeLocation("loader.py", ("entry",)),)
+    assert (
+        ground_compound_candidates(case, episode, numbered, locations, grounder)[0].file
+        == "pkg/a/loader.py"
+    )
+    failed = replace(result, tool_output="Exit code: 1")
+    assert ground_compound_candidates(case, episode, failed, locations, grounder) == ()
+
+
+def test_compound_recognition_ignores_comments_and_rejects_ambiguous_calls() -> None:
+    from evaluation.trace_commands import is_compound_search
+
+    assert not is_compound_search("echo done # && grep -n entry pkg/loader.py")
+    assert is_compound_search("rg '#x' pkg/loader.py && echo ok")
+    action = TraceEvent(
+        1,
+        "assistant",
+        "",
+        tool_calls=(
+            ToolCall("shared", "bash", "cd /app && grep -n entry pkg/loader.py"),
+            ToolCall("shared", "bash", "pwd"),
+        ),
+    )
+    result = TraceEvent(2, "tool", "", tool_output="ambiguous", tool_call_id="shared")
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "trace",
+        "Improve startup",
+        "base",
+        (action, result),
+        {"workspace_root": "/app"},
+    )
+    discovered = find_search_episodes(case.events, case=case)
+    assert discovered.episodes == ()
+    assert discovered.skip_reasons == ("ambiguous_tool_result",)

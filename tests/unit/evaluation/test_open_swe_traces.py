@@ -90,6 +90,7 @@ def test_normalize_record_falls_back_to_the_base_commit_in_the_prompt_prose() ->
     # appears inside the task-prompt prose of a trajectory message.
     record = _record()
     del record["base_commit"]
+    record["trajectory"].insert(0, {"role": "assistant", "content": None})
     sha = "c1b84971523837292feb394d4a1ec3ce699fa284"
     trajectory = record["trajectory"]
     assert isinstance(trajectory, list)

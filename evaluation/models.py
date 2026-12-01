@@ -96,15 +96,31 @@ class UsageEvidence:
     event_index: int
     kind: str
     classes: tuple[str, ...] = ()
+    search_event_id: int | None = None
+    search_call_id: str | None = None
+    search_result_event_ids: tuple[int, ...] = ()
+    usage_call_id: str | None = None
+    usage_call_index: int | None = None
+    usage_result_event_ids: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "file": self.file,
             "functions": list(self.functions),
             "classes": list(self.classes),
             "event_index": self.event_index,
             "kind": self.kind,
         }
+        if self.search_event_id is not None:
+            result.update(
+                search_event_id=self.search_event_id,
+                search_call_id=self.search_call_id,
+                search_result_event_ids=list(self.search_result_event_ids),
+                usage_call_id=self.usage_call_id,
+                usage_call_index=self.usage_call_index,
+                usage_result_event_ids=list(self.usage_result_event_ids),
+            )
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +129,7 @@ class SearchTaskSegment:
 
     event_ids: tuple[int, ...]
     summary: str
+    first_search_event_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

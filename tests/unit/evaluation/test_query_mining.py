@@ -851,3 +851,355 @@ def test_mine_queries_skips_trace_without_search_supervision_before_model_call()
     assert batch.search_episode_count == 0
     assert batch.eligible_episode_count == 0
     assert generator.prompts == []
+
+
+def _python_mining_case(tmp_path: Path) -> tuple[TraceCase, FunctionGrounder]:
+    names = ["catalog", "loader", "cache", "unused"]
+    (tmp_path / "pkg").mkdir()
+    for name in names:
+        (tmp_path / f"pkg/{name}.py").write_text(
+            f"async def {name}_entry():\n    return 1\n\ndef {name}_policy():\n    return 2\n"
+        )
+    events = [
+        TraceEvent(0, "assistant", "I will explore how startup resolves and reuses settings."),
+        TraceEvent(1, "assistant", "", "bash", "ls"),
+        TraceEvent(2, "tool", "", tool_output="pkg\ndocs"),
+        TraceEvent(3, "assistant", "BOUNDARY_SENTINEL", "bash", "head -n 1 pkg/catalog.py"),
+        TraceEvent(4, "tool", "", tool_output="EARLY_READ_OUTPUT_SENTINEL"),
+        TraceEvent(5, "assistant", "", "bash", "ls pkg"),
+        TraceEvent(6, "tool", "", tool_output="unused.py"),
+        TraceEvent(7, "assistant", "", "bash", "grep -n entry pkg/loader.py"),
+        TraceEvent(8, "tool", "", tool_output="1:SEARCH_RESULT_SENTINEL"),
+        TraceEvent(9, "assistant", "", "bash", "cat pkg/loader.py"),
+        TraceEvent(10, "tool", "", tool_output="async def loader_entry():\n    return 1"),
+        TraceEvent(11, "assistant", "", "bash", "rg -n entry pkg/cache.py"),
+        # Keep both searches file-level: these fixtures exercise batched symbol fallback.
+        TraceEvent(12, "tool", "", tool_output="pkg/cache.py:1:SEARCH_RESULT_SENTINEL"),
+        TraceEvent(13, "assistant", "", "bash", "cat pkg/cache.py"),
+        TraceEvent(14, "tool", "", tool_output="async def cache_entry():\n    return 1"),
+        TraceEvent(
+            15,
+            "assistant",
+            "",
+            "finish",
+            '{"message":"Updated pkg/loader.py loader_entry and PATCH_SENTINEL."}',
+        ),
+    ]
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "run",
+        "Settings disagree during startup.\nRequirements: reuse defaults.",
+        "BASE_SENTINEL",
+        tuple(events),
+        {"workspace_root": "/app", "patch": "PATCH_SENTINEL"},
+        (CodeLocation("pkg/loader.py", ("loader_entry",)),),
+    )
+    return case, FunctionGrounder(tmp_path, language="python")
+
+
+def _python_segments(*, search_only: bool = False) -> str:
+    return json.dumps(
+        {
+            "tasks": [
+                {"event_ids": [5, 6], "summary": "ENUMERATION_SENTINEL"},
+                {
+                    "event_ids": [7, 8] if search_only else [7, 8, 9, 10],
+                    "summary": "LOADER_SEGMENT_SENTINEL",
+                },
+                {
+                    "event_ids": [11, 12] if search_only else [11, 12, 13, 14],
+                    "summary": "CACHE_SEGMENT_SENTINEL",
+                },
+            ]
+        }
+    )
+
+
+def _fallback_rows(*answers: list[CodeLocation]) -> str:
+    return json.dumps(
+        {
+            "tasks": [
+                {"task_index": index, "answer": [item.to_dict() for item in answer]}
+                for index, answer in enumerate(answers, start=1)
+            ]
+        }
+    )
+
+
+def _mine_python(case: TraceCase, generator: _Generator, grounder: FunctionGrounder, **kwargs):
+    return mine_task_queries(
+        case,
+        generator,
+        segmentation_prompt_version="fixture-segment",
+        query_prompt_version="fixture-query",
+        max_segmentation_prompt_chars=100000,
+        grounder=grounder,
+        **kwargs,
+    )
+
+
+def test_python_slice_fallback_uses_only_confirmed_files(tmp_path: Path) -> None:
+    case, grounder = _python_mining_case(tmp_path)
+    bad = [
+        CodeLocation("pkg/unused.py", ("unused_entry",)),
+        CodeLocation("pkg/loader.py", ("new_entry",)),
+    ]
+    good = [CodeLocation("pkg/cache.py", ("cache_entry",))]
+    query = json.loads(_valid_response("How startup settings are cached across requests"))
+    generator = _Generator(
+        _python_segments(),
+        _fallback_rows(bad, good),
+        json.dumps({"queries": [{**query, "task_index": 2}]}),
+    )
+    batch = _mine_python(case, generator, grounder)
+    assert batch.skip_reasons == ("no_task_gold", "no_symbol_gold")
+    assert batch.queries[0].query_id == "run:task:2"
+    assert batch.queries[0].answer == tuple(good)
+    assert batch.queries[0].trace_answer == (CodeLocation("pkg/loader.py", ("loader_entry",)),)
+    assert "task_index 1" in generator.prompts[1]
+    assert "ENUMERATION_SENTINEL" not in generator.prompts[1]
+    assert "PATCH_SENTINEL" not in generator.prompts[1]
+
+
+def test_sequential_mining_carries_only_evidence_available_at_each_search(tmp_path: Path) -> None:
+    case, grounder = _python_mining_case(tmp_path)
+    segments = json.loads(_python_segments(search_only=True))
+    query = json.loads(_valid_response("How startup settings are cached across requests"))
+    loader = CodeLocation("pkg/loader.py", ("loader_entry",))
+    cache = CodeLocation("pkg/cache.py", ("cache_entry",))
+    generator = _Generator(
+        json.dumps(segments),
+        _fallback_rows([loader], [cache]),
+        json.dumps(
+            {
+                "task_index": 0,
+                "status": "context_only",
+                "actions": [{"text": "ENUMERATED_MODULES", "event_ids": [5]}],
+                "findings": [
+                    {"text": "EARLY_FINDING", "event_ids": [6]},
+                    {"text": "INVALID_EVIDENCE", "event_ids": [True]},
+                ],
+            }
+        ),
+        json.dumps(
+            {
+                **query,
+                "task_index": 1,
+                "query_basis_event_ids": [8],
+                "actions": [],
+                "findings": [{"text": "LOADER_FINDING", "event_ids": [8]}],
+            }
+        ),
+        json.dumps(
+            {
+                **query,
+                "task_index": 2,
+                "query_basis_event_ids": [8],
+                "actions": [],
+                "findings": [],
+            }
+        ),
+    )
+
+    batch = _mine_python(case, generator, grounder, query_mode="sequential")
+
+    assert batch.skip_reasons == ("no_task_gold", "invalid_query_basis")
+    assert batch.sequential_calls == 3
+    assert batch.sequential_attempts[0]["before_search_event_ids"] == [0, 1, 2, 3]
+    assert batch.sequential_attempts[1]["prior_context_event_ids"] == [5, 6]
+    assert batch.sequential_attempts[1]["skip_reason"] == "invalid_query_basis"
+    assert batch.sequential_attempts[2]["prior_context_event_ids"] == [5, 6, 8]
+    assert len(batch.queries) == 1
+    record = batch.queries[0]
+    assert record.query_id == "run:task:2"
+    assert record.answer == (cache,)
+    assert record.trace_answer == (loader,)
+    assert record.provenance["first_search_event_index"] == 11
+    assert record.provenance["query_basis_event_ids"] == [8]
+    assert "ENUMERATED_MODULES" in generator.prompts[3]
+    assert "LOADER_FINDING" not in generator.prompts[3]
+    assert "EARLY_FINDING" in generator.prompts[4]
+    assert "LOADER_FINDING" in generator.prompts[4]
+    assert "INVALID_EVIDENCE" not in generator.prompts[4]
+    assert "PATCH_SENTINEL" not in generator.prompts[4]
+
+
+def test_sequential_mining_continues_after_a_failed_summary(tmp_path: Path) -> None:
+    case, grounder = _python_mining_case(tmp_path)
+    loader = CodeLocation("pkg/loader.py", ("loader_entry",))
+    cache = CodeLocation("pkg/cache.py", ("cache_entry",))
+    query = json.loads(_valid_response("How startup settings are cached across requests"))
+    final = {
+        **query,
+        "task_index": 2,
+        "query_basis_event_ids": [6],
+        "actions": [],
+        "findings": [],
+    }
+    generator = _Generator(
+        _python_segments(search_only=True),
+        _fallback_rows([loader], [cache]),
+        json.dumps(
+            {
+                "task_index": 0,
+                "status": "context_only",
+                "actions": [{"text": "Prior action", "event_ids": [5]}],
+                "findings": [
+                    {"text": "Prior finding", "event_ids": [6]},
+                    {"text": " prior   finding ", "event_ids": [6]},
+                ],
+            }
+        ),
+        "broken JSON",
+        json.dumps(final),
+    )
+    batch = _mine_python(
+        case, generator, grounder, query_mode="sequential", max_prior_context_chars=95
+    )
+    assert batch.skip_reasons == ("no_task_gold", "invalid_model_json")
+    assert batch.queries[0].query_id == "run:task:2"
+    assert len(batch.queries[0].provenance["prior_context"]) == 1
+    assert batch.queries[0].provenance["dropped_prior_context"] == 2
+    assert "Prior action" not in generator.prompts[-1]
+
+
+def test_sequential_mining_ends_at_last_slice_with_symbols(tmp_path: Path) -> None:
+    case, grounder = _python_mining_case(tmp_path)
+    loader = CodeLocation("pkg/loader.py", ("loader_entry",))
+    query = json.loads(_valid_response("How default settings are resolved during startup"))
+    generator = _Generator(
+        _python_segments(search_only=True),
+        _fallback_rows([loader], []),
+        json.dumps({"task_index": 0, "status": "context_only", "actions": [], "findings": []}),
+        json.dumps(
+            {**query, "task_index": 1, "query_basis_event_ids": [], "actions": [], "findings": []}
+        ),
+    )
+    batch = _mine_python(case, generator, grounder, query_mode="sequential")
+    assert [row.query_id for row in batch.queries] == ["run:task:1"]
+    assert batch.sequential_calls == 2
+    assert batch.skip_reasons == ("no_task_gold", "no_symbol_gold")
+
+    no_symbols = _Generator(_python_segments(search_only=True), _fallback_rows([], []))
+    batch = _mine_python(case, no_symbols, grounder, query_mode="sequential")
+    assert not batch.queries
+    assert batch.sequential_calls == 0
+    assert len(no_symbols.prompts) == 2
+
+
+@pytest.mark.parametrize("extracted", [True, False])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /app && grep -n entry pkg/loader.py",
+        "cd /app && sed -n '1,2p' pkg/catalog.py && grep -n entry pkg/loader.py",
+    ],
+)
+def test_compound_search_extracts_only_its_paired_output(
+    tmp_path: Path, extracted: bool, command: str
+) -> None:
+    case, grounder = _python_mining_case(tmp_path)
+    file = tmp_path / "pkg/loader.py"
+    file.write_text(file.read_text() + "\n\nclass SettingsLoader:\n    pass\n")
+    event = case.events[7]
+    events = (
+        *case.events[:7],
+        replace(
+            event,
+            tool_name=None,
+            tool_input=None,
+            tool_calls=(ToolCall("search", "bash", command), ToolCall("sibling", "bash", "pwd")),
+        ),
+        TraceEvent(
+            8,
+            "tool",
+            "",
+            tool_output="1:async def loader_entry():\n8:class SettingsLoader:",
+            tool_call_id="search",
+        ),
+        TraceEvent(9, "tool", "", tool_output="SIBLING_SENTINEL", tool_call_id="sibling"),
+        TraceEvent(10, "assistant", "Use loader_entry and SettingsLoader from pkg/loader.py."),
+        *case.events[11:],
+    )
+    raw_segments = json.dumps(
+        {"tasks": [{"event_ids": [7, 8], "summary": "Locate settings loading"}]}
+    )
+    raw_results = json.dumps(
+        {
+            "operations": [
+                {
+                    "kind": "search",
+                    "file": "/app/pkg/loader.py",
+                    "functions": ["loader_entry", "new_method"],
+                    "classes": ["SettingsLoader", "UnknownLoader"],
+                    "command_index": None,
+                    "evidence": [
+                        {"source": "output", "result_event_id": 8, "start_line": 1, "end_line": 2}
+                    ],
+                },
+            ]
+            if extracted
+            else []
+        }
+    )
+    query = json.loads(_valid_response("How default settings are loaded during startup"))
+    generator = _Generator(
+        raw_segments,
+        raw_results,
+        *(
+            [
+                json.dumps(
+                    {
+                        **query,
+                        "task_index": 0,
+                        "query_basis_event_ids": [],
+                        "actions": [],
+                        "findings": [],
+                    }
+                )
+            ]
+            if extracted
+            else []
+        ),
+    )
+
+    batch = _mine_python(replace(case, events=events), generator, grounder, query_mode="sequential")
+
+    assert batch.segment_event_ids == ((7, 8),)
+    assert batch.compound_result_calls == 1
+    prompt = generator.prompts[1]
+    assert command in prompt
+    assert "1:async def loader_entry():" in prompt
+    assert not any(
+        token in prompt
+        for token in (
+            "SIBLING_SENTINEL",
+            "BASE_SENTINEL",
+            "PATCH_SENTINEL",
+            "Settings disagree",
+            "Use loader_entry",
+        )
+    )
+    assert batch.fallback_attempts == 0
+    if extracted:
+        assert batch.queries[0].answer == (
+            CodeLocation("pkg/loader.py", ("loader_entry",), ("SettingsLoader",)),
+        )
+        assert batch.queries[0].usage_evidence[0].event_index == 10
+    else:
+        assert not batch.queries
+        assert "no_task_gold" in batch.skip_reasons
+
+
+def test_search_command_with_quoted_and_operator_stays_on_static_path(tmp_path: Path) -> None:
+    case, grounder = _python_mining_case(tmp_path)
+    events = list(case.events)
+    events[7] = replace(events[7], tool_input="grep -n 'entry && defaults' pkg/loader.py")
+    generator = _Generator(_python_segments(search_only=True), _fallback_rows([], []))
+    batch = _mine_python(
+        replace(case, events=tuple(events)), generator, grounder, query_mode="sequential"
+    )
+    assert batch.compound_result_calls == 0
+    assert len(generator.prompts) == 2

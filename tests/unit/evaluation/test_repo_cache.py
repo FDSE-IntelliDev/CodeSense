@@ -97,3 +97,48 @@ def test_two_commits_of_one_repo_get_distinct_directories(tmp_path: Path) -> Non
     assert first != second
     assert first == (projects / "owner__repo__c1").resolve()
     assert second == (projects / "owner__repo__c2").resolve()
+
+
+def test_pinned_checkout_is_verified_and_dirty_cache_is_rejected(tmp_path, monkeypatch) -> None:
+    import subprocess
+
+    from evaluation.repo_cache import resolve_pinned_repo
+
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    subprocess.run(["git", "init", "-q", str(upstream)], check=True)
+    (upstream / "example.py").write_text("def load(): pass\n")
+    subprocess.run(["git", "-C", str(upstream), "add", "example.py"], check=True)
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(upstream),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "-qm",
+            "baseline",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0
+    revision = subprocess.check_output(
+        ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+    ).strip()
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{upstream.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
+
+    projects = tmp_path / "cache"
+    checkout = resolve_pinned_repo("owner/repo", revision, projects)
+    assert (checkout / "example.py").read_text() == "def load(): pass\n"
+    assert resolve_pinned_repo("owner/repo", revision, projects) == checkout
+
+    (checkout / "example.py").write_text("def modified(): pass\n")
+    with pytest.raises(ValueError, match="does not match clean baseline"):
+        resolve_pinned_repo("owner/repo", revision, projects)
+    assert (checkout / "example.py").read_text() == "def modified(): pass\n"

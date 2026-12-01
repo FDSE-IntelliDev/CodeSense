@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from evaluation.models import SearchTaskSegment, TraceCase, TraceEvent
-from evaluation.trace_search import find_search_episodes
+from evaluation.trace_search import EpisodeDiscovery, find_search_episodes
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,21 +16,43 @@ class TaskSegmentation:
 
 
 def build_segmentation_prompt(
-    case: TraceCase, *, prompt_version: str, max_prompt_chars: int
+    case: TraceCase,
+    *,
+    prompt_version: str,
+    max_prompt_chars: int,
+    discovery: EpisodeDiscovery | None = None,
 ) -> str:
-    """Show every assistant/tool event while keeping large fields bounded."""
+    """Show recognized search pairs, excluding parallel non-search arguments."""
+    episodes = (discovery or find_search_episodes(case.events, case=case)).episodes
+    calls = {}
+    for episode in episodes:
+        calls.setdefault(episode.anchor_event, []).append(episode.tool_call)
+    search_ids = {
+        index
+        for episode in episodes
+        for index in (episode.anchor_event, *(result.index for result in episode.result_events))
+    }
     hints = "\n".join(
         f"action {episode.anchor_event} -> result "
         + ", ".join(str(event.index) for event in episode.result_events)
-        for episode in find_search_episodes(case.events).episodes
+        for episode in episodes
     )
     events = "\n".join(
         rendered
         for event in case.events
-        if event.role.lower() in {"assistant", "tool"}
-        if (rendered := render_trace_event(event))
+        if event.index in search_ids
+        if (
+            rendered := render_trace_event(
+                replace(
+                    event, tool_calls=tuple(calls[event.index]), tool_name=None, tool_input=None
+                )
+                if event.index in calls
+                else event
+            )
+        )
     )
-    prompt = f"""Extract independent code-search tasks from this Java coding-agent trace.
+    language = case.language.title()
+    prompt = f"""Extract independent code-search tasks from this {language} coding-agent trace.
 
 Prompt version: {prompt_version}
 Issue statement:
@@ -39,14 +61,15 @@ Issue statement:
 Recognized code-search action/result pairs (hints, not an exhaustive list):
 {hints or "(none)"}
 
-Assistant and tool events in their original order:
+Recognized search events and their paired outputs in original order:
 {events or "(none)"}
 
 Return one JSON object only:
 {{"tasks":[{{"event_ids":[...],"summary":"one brief task description"}}]}}
-Emit only code-location tasks: each needs a search action, its paired result, and
-later events showing that a found production Java file was read or used. Include
-those later events in the same task even if other events lie between them. Event
+Emit only code-location tasks. Group the supplied search calls and paired results
+by investigative intent. Return only their original event IDs. Later use is
+verified separately and is not required for segmentation.
+Parallel tool results are paired by call ID. Selected events may have gaps. Event
 IDs refer to the original trace and may be sparse. Group repeated searches
 serving one semantic goal; keep different search goals separate.
 Do not emit implementation, test-running, build, or git-history tasks. A task summary
@@ -59,14 +82,21 @@ or code answers.
     return prompt
 
 
-def parse_task_segments(case: TraceCase, raw: str | None) -> TaskSegmentation:
+def parse_task_segments(
+    case: TraceCase,
+    raw: str | None,
+    *,
+    search_only: bool = False,
+    discovery: EpisodeDiscovery | None = None,
+) -> TaskSegmentation:
     """Validate model-selected event IDs against actual search/result binding."""
     payload = _json_object(raw)
     if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
         return TaskSegmentation((), ("invalid_model_json",))
 
     by_id = {event.index: event for event in case.events}
-    discovery = find_search_episodes(case.events)
+    discovery = discovery or find_search_episodes(case.events, case=case)
+    anchors = {episode.anchor_event for episode in discovery.episodes}
     found: list[tuple[int, SearchTaskSegment]] = []
     reasons: list[str] = []
     owned_searches: set[int] = set()
@@ -100,7 +130,6 @@ def parse_task_segments(case: TraceCase, raw: str | None) -> TaskSegmentation:
             reasons.append("final_answer_event")
             continue
 
-        anchors = {episode.anchor_event for episode in discovery.episodes}
         if not selected & anchors:
             reasons.append(
                 "ambiguous_tool_result"
@@ -124,8 +153,20 @@ def parse_task_segments(case: TraceCase, raw: str | None) -> TaskSegmentation:
             reasons.append("duplicate_search_owner")
             continue
         owned_searches.update(complete)
-        segment = SearchTaskSegment(tuple(sorted(ids)), summary.strip())
         first_search = min(discovery.episodes[position].anchor_event for position in complete)
+        if search_only:
+            owned = {
+                index
+                for position in complete
+                for index in (
+                    discovery.episodes[position].anchor_event,
+                    *(r.index for r in discovery.episodes[position].result_events),
+                )
+            }
+            if selected != owned:
+                reasons.append("non_search_context_removed")
+            ids = sorted(owned)
+        segment = SearchTaskSegment(tuple(sorted(ids)), summary.strip(), first_search)
         found.append((first_search, segment))
 
     found.sort(key=lambda item: (item[0], item[1].event_ids))
@@ -141,6 +182,8 @@ def render_trace_event(event: TraceEvent) -> str:
         parts.append(f"text: {_clip(event.text)}")
     if event.tool_input:
         parts.append(f"input: {_clip(event.tool_input)}")
+    if event.tool_call_id:
+        parts.append(f"result_for: {event.tool_call_id}")
     if event.tool_output:
         parts.append(f"output: {_clip(event.tool_output)}")
     for call in event.tool_calls:

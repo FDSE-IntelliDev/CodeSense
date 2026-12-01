@@ -13,8 +13,12 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from codesense.lang.java.scanner import JavaDeclarationScanner
+
+if TYPE_CHECKING:
+    from evaluation.function_grounding import FunctionGrounder
 
 __all__ = [
     "clean_record",
@@ -54,24 +58,29 @@ def _declared_symbols(source_text: str) -> tuple[set[str], set[str]]:
     return functions, {name for name, count in counts.items() if count == 1}
 
 
-def clean_record(record: Mapping[str, object], repo_root: Path) -> dict[str, object]:
+def clean_record(
+    record: Mapping[str, object], repo_root: Path, *, language: str = "java"
+) -> dict[str, object]:
     """Return a copy annotated with per-file and per-function existence.
 
     Original file paths and function lists remain untouched. ``file_exist`` is
     false unless the path names a file in ``repo_root``; ``function_exist`` maps
-    each original function spelling to whether the Java scanner found its
-    normalized callable name in that file.
+    each original function spelling to whether the baseline declares it under
+    the language's name rules.
     """
+    from evaluation.function_grounding import FunctionGrounder
+
+    grounder = FunctionGrounder(repo_root, language=language)
     cleaned = dict(record)
     for field_name in _ANSWER_FIELDS:
         locations = cleaned.get(field_name)
         if not isinstance(locations, list):
             continue
-        cleaned[field_name] = [_clean_location(loc, repo_root) for loc in locations]
+        cleaned[field_name] = [_clean_location(loc, grounder) for loc in locations]
     return cleaned
 
 
-def _clean_location(location: object, repo_root: Path) -> object:
+def _clean_location(location: object, grounder: FunctionGrounder) -> object:
     if not isinstance(location, Mapping):
         return location
     file = str(location.get("file") or "")
@@ -79,33 +88,15 @@ def _clean_location(location: object, repo_root: Path) -> object:
     function_values = functions if isinstance(functions, list) else []
     classes = location.get("classes")
     class_values = classes if isinstance(classes, list) else []
-    path = repo_root / file
-    file_exists = bool(file) and path.is_file()
-    source = _read_source(path) if file_exists else None
-    declared_functions, declared_classes = (
-        _safe_declared_symbols(source) if source else (set(), set())
-    )
     return {
         **dict(location),
-        "file_exist": file_exists,
+        "file_exist": bool(file) and grounder.file_exists(file),
         "function_exist": {
-            str(function): normalize_function_name(function) in declared_functions
-            for function in function_values
+            str(value): bool(grounder.existing_functions(file, (value,)))
+            for value in function_values
         },
-        "class_exist": {str(name): str(name) in declared_classes for name in class_values},
+        "class_exist": {
+            str(value): bool(grounder.existing_classes(file, (str(value),)))
+            for value in class_values
+        },
     }
-
-
-def _safe_declared_symbols(source: str) -> tuple[set[str], set[str]]:
-    """Treat one scanner failure as unknown symbols for this file."""
-    try:
-        return _declared_symbols(source)
-    except Exception:  # noqa: BLE001 -- one malformed file must not stop mining
-        return set(), set()
-
-
-def _read_source(path: Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
