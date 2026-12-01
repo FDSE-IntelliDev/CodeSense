@@ -195,12 +195,12 @@ Path(nodes: tuple[int, ...], edges: tuple[Edge, ...])
 |---|---|---|
 | `contains` | 容器声明 → 成员声明 | 从 `container` 字段派生，置信度 1.0 |
 | `calls` | 调用者声明 → 被调用声明 | 轻量类型/名称解析得到，可能不完整 |
-| `references` | 最小引用宿主声明或文件 → 被引用声明 | 广义引用；调用和 import 也会同时形成该边 |
-| `imports` | 文件 → 被 import 的声明 | import 的精确关系 |
+| `references` | 宿主声明或文件 → 被引用声明或模块文件 | 广义引用；调用和 import 同时形成同来源 references |
+| `imports` | 文件 → 被 import 的声明或模块文件 | Python 模块导入支持文件目标 |
 | `in_file` | 声明 → 所属文件 | 源路径事实，置信度 1.0 |
-| `extends` | 子类型 → 父类型 | Java `supertypes` 的低成本近似关系 |
+| `extends` | 子类型 → 父类型 | Java 轻量解析；Python 可确定的直接基类 |
 | `implements` | 实现类型/方法 → 接口/接口方法 | 类型和方法共享 edge kind，由端点 kind 区分 |
-| `overrides` | 覆盖方法 → 被覆盖方法 | Java 签名启发式关系 |
+| `overrides` | 覆盖方法 → 被覆盖方法 | Java 签名启发式；Python 单一直接基类的唯一同名方法，confidence 0.9 |
 
 图是项目内、轻量、无需完整构建的近似图，不应当成完整 CodeQL/LSP 语义图。
 
@@ -771,7 +771,19 @@ function / method / constructor
 field / variable
 ```
 
-其中 `type` 扩展为所有类型声明；`method`/`function` 包含普通方法和构造器。未知 target 会被忽略，避免错误模型输出成为意外的空结果过滤器。
+其中 `type` 扩展为所有类型声明；`function` 包含 function/method/constructor，`method`
+只包含 method/constructor；`variable` 包含 variable/field。未知 target 会被忽略。
+Python 的 decorator 使用经 annotation postings 检索，`target=annotation` 仍表示
+annotation_type，不自动表示 decorator 函数定义。
+
+软 imports 按文件→声明、文件→文件分层；软 references 支持声明/文件两端的四种组合。
+接地密度的 degree 也按相同物理角色过滤，避免新增端点形态改变旧 Java 分数。
+硬结果关系只有包含 imports 时才使用共享 resolve_result_endpoint，按每种 edge 独立投影后
+合并：imports 可扩展 anchor 到 owner file，references/calls 使用原始 anchor；references-only
+保持原始一跳 project。Plan 与编译脚本使用同一规则。
+
+Element 可读 qualified_name、parse_status、definition_line、language；Hit 保留限定名、
+container、语言和解析状态。诊断仅在非空时追加到 notes 末尾，recovered 不改变词法分数。
 
 ## 14. planned route 的执行计划
 
@@ -989,7 +1001,9 @@ for sid, element in found.nodes.items():
 
 ## 20. 当前能力边界
 
-- 当前内置语言 adapter 是 Java；QL 数据模型本身不绑定语言。
+- 当前内置 Java/Python adapter；QL 数据模型及共享匹配器不绑定具体语言。
+- Python 框架 canonical 身份只在 Stage 1 根据本文件绑定确认；type hint 不当作 decorator，
+  跨文件 re-export、运行时类型与完整 MRO 不承诺解析。planned 逐 unit modifier IR 仍未补齐。
 - 调用和引用图是轻量静态近似，不覆盖完整动态分派、反射和外部库。
 - 查询阶段没有通用在线 embedding reranker；语义词汇接地主要在构建索引时完成。
 - 没有第一等的 regex、代码片段或 CodeQL Satisfier。

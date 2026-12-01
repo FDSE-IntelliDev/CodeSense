@@ -1,5 +1,49 @@
 # CodeSense Changelog
 
+## 2026-11-30 — Python tree-sitter adapter 首版
+
+- 默认索引支持 Java/Python；Python 保留局部损坏源码中的可确认声明、诊断、限定身份与恢复状态，不运行目标代码。
+- 增加作用域/导入绑定和 Python 关系派生；calls/imports 同步产生 references，通用 pipeline 可跳过 GraphBuilder。
+- 框架 expansion 按目标语言隔离；接通 Python function/variable targets、imports/references 文件端点与语言提示，保持 Plan/脚本一致。
+- Hit 元数据经实际报告 serializer 保留；Python 总指标与 at_k 共用限定名，按所选 repo/commit 批前聚合语言并校验缓存能力版本。
+- 提供只读离线验收 API/薄入口：当前 TaskFlow 覆盖 11 个快照、62 个文件、53 个唯一 gold 符号，无缺失或归属/范围冲突；保留 2 条解析诊断。此为脏工作区开发覆盖核验，不代表真实模型检索效果。
+
+## 2026-11-29 — Python language adapter 设计与实施计划
+
+- 确认采用 tree-sitter，定义编辑中 Python 源码的局部恢复、诊断、声明身份和静态关系边界。
+- 明确共享 satisfier 与语言专属 decorator 解析的分工，以及 framework expansion 的语言隔离要求。
+- 编写 11 项实施任务，覆盖通用扫描接口、索引兼容、Python targets、限定名评分和 TaskFlow 离线验收；本次只完成设计与计划，尚未实现产品代码。
+
+## 2026-11-27 — Trace 内统一解析缓存与向后取证
+
+- sequential 流程按 assistant 事件缓存所有调用的代码操作，保留调用 ID、位置、返回及证据行；搜索候选和后续使用共用解析结果，空结果和失败也缓存。复合搜索单对抽取全部操作，其他使用静态优先、LLM 兜底。
+- 从候选搜索返回后取证至轨迹末尾，保留多次搜索来源；并行调用、全仓重复命中、不同符号和失败读写分别校验。Java/Python 读取均验证基线文本，编辑后行号不直接提升旧符号。
+- 分片模型只选择搜索配对；query prompt 新增组内调查说明和搜索后邻近总结，仅取 assistant 文本，单独预算与事件编号。搜索前事实仍受 cutoff 限制。
+- 逐片日志细分候选、使用、符号补标和生成去向；正式样本关联搜索与使用的调用及返回。保留手动数据源参数和原子 JSONL 发布。
+- 以临时基线回归和真实 TaskFlow 12 条轨迹、85 个 episode 的固定响应回放验证机制；回放计数不代表真实模型的 query 质量或召回提升。
+
+## 2026-11-26 — 逐切片生成语义检索 query
+
+- Open-SWE 和 TaskFlow 共用逐切片流程。白名单静态识别复合搜索命令，带 `&&` 的调用逐对抽取文件和符号，其余命令沿用静态结果解析。候选使用固定基线和片内后续证据校验。
+- 每片同时生成检索 query、调查动作和发现。前序摘要按当前首次搜索事件裁剪，保留原事件编号、实际注入的上下文及逐片生成日志。
+- 移除人工审阅和绑定入口。逐片模式写入独立 JSONL 路径，便于对比历史样本。
+- 搜索结果抽取单独记录调用数和成功数。整批运行成功后发布 JSONL，异常退出保留原输出。
+
+## 2026-11-24 — 搜索轨迹的早期语义 query
+
+- TaskFlow 入口将成功 Python 运行关联到固定版本的 Pro v1 与提示表，按 issue 去重并从精确基线验证源码。并行工具结果按调用 ID 关联，试验产物沿用早期模式的审阅与导出流程。
+
+- 搜索任务流水线支持静态解析源码搜索、文件枚举和定向阅读，在 Python 基线用 AST 核验限定方法名、异步函数和类。文件级切片按原任务编号批量补标。
+- 新增早期 query 生成模式。每条轨迹共用首次源码操作前的上下文，人工用候选 ID 和任务编号绑定，并从已校验答案中选取相关符号后导出正式 JSONL。
+
+## 2026-11-17 — Ultra-codegen 独立搜索策略
+
+- 新增 `ultra-codegen` route，与 lexical、planned、codegen 并列；复用 planned 的有界词表抽取、Pydantic schema 和纠错，再将结构化理解与原始 query 输入现有脚本生成器。普通 codegen prompt 不变，不增加开关、第二套执行器或词表输入。
+- 共用脚本 normalization、校验、有限修复、执行、target/intent、Top20 与 lexical 去重补齐；生成及修复携带同一理解上下文。理解失败退回普通 codegen，脚本路径失败最终 lexical；保留显式/空 target 及失败脚本。
+- 评估默认并列四条策略，保留独立 actual_route/route_fidelity、primary 与来源，新增可选 understanding 阶段记录和两种 viewer 的安全折叠详情。总耗时包含理解与失败/修复，不重新计算另一套指标。
+- 补齐综合 viewer 的策略发现：目录和报告加载合并配置顺序与实际 query routes，实时页面也不会因旧元数据漏掉 `ultra-codegen`；兼容新旧报告及对比模式，不伪造缺失策略结果或重算指标。
+- 本轮使用 fake/stub 模型验证，不运行真实付费模型或完整 benchmark，不宣称召回提升；原有 CodeGraph 极短超时测试单独报告。
+
 ## 2026-11-16 — Claude 每 query agent trace
 
 - 增加顶部 `SAVE_AGENT_TRACE` 开关，默认保存每 query 独立 UUID 的原生 session JSONL 到 raw，报告关联 query、session ID、归档路径与捕获状态。

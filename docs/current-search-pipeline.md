@@ -57,12 +57,19 @@ init 分成“一次性构建”和“进程内装载”两部分。前者由 `P
 
 | 输入 | 处理 | 产物 |
 |---|---|---|
-| 仓库根目录、已注册语言适配器 | 遍历受支持的源码文件；当前内置语言是 Java，使用 tree-sitter 解析声明和引用 | `Declaration`、`ReferenceUse`、语言和解析统计 |
+| 仓库根目录、已注册语言适配器 | 默认扫描 Java/Python，使用 tree-sitter 解析；Python 还提取 frozen 作用域、绑定和使用点 | `ScanResult`、语言和解析诊断 |
 | 每个声明 | 保留受支持的 kind，并记录名称、文件、行号、签名、容器、文档、修饰符和语言 | 稳定 `symbol_id` 的声明节点 |
 | 声明文本 | 对 name、signature、container、doc、annotation 等字段切词 | term → `(symbol_id, field, tf)` 的 postings |
 | 同一次解析得到的声明 | 生成项目语料，供可选的 grounding/finetune 使用 | `sentences`；不需要再次读取源码 |
 
-单个文件解析失败只增加 `stats.failed` 并跳过该文件，不会让整个索引构建失败。
+普通逐文件故障计入 `stats.failed`；Python 的局部 ERROR/MISSING 不等于整个文件失败，
+能确认的声明保留为 recovered，空文件和 ERROR-only 文件仍有文件节点。grammar 无法加载
+抛出 `ParserUnavailableError` 并终止构建，避免发布无 Python 能力的空缓存。
+
+Stage 1 在返回 ScanResult 前完成文件内 lexical qualified_name、canonical decorator 身份和
+modifier，再生成 symbols/postings。Stage 2 只产生 RelationBatch，不回写这些字段。
+Python derive_graph 接管除 in_file 外的图，跳过 GraphBuilder 构造及 observe；边统计进入
+`relation_counts`，`Stats.edges` 统计合并去重后的总数，旧 calls/imports 计数仍属于旧图路径。
 
 ### 1.2 文件节点与代码图
 
@@ -77,6 +84,10 @@ init 分成“一次性构建”和“进程内装载”两部分。前者由 `P
 
 所有边会去重，并保留 `confidence`、`provenance` 和可用时的 source site。
 图既服务于 planned/codegen 的显式关系操作，也服务于 lexical 的结构邻近性加权。
+
+Python 模块导入可为文件→模块文件，符号导入为文件→声明；成功 calls/imports 同时派生
+同来源 references。模块名只在候选源码根和已有包边界内生成，不剥离为任意路径后缀。
+函数裸名查找跳过 class，self/cls 推断要求真实首个位置参数；未知、动态和歧义目标不连边。
 
 ### 1.3 项目词表与复合词切分
 
@@ -111,7 +122,7 @@ query 写 `buffer`，项目可能写 `buf`；query 写 `backpressure`，项目�
 
 | 文件 | 内容 |
 |---|---|
-| `meta.json` | 项目、源码根目录、commit、构建时间、语言、format version 和统计量 |
+| `meta.json` | 项目、源码根目录、commit、构建时间、实际语言、format version、parser_versions 和统计量 |
 | `index.json` | symbols、postings、edges、声明数量 |
 | `expansion.json` | 一般 query 词到项目实际 term 的接地映射 |
 
@@ -121,6 +132,7 @@ query 写 `buffer`，项目可能写 `buf`；query 写 `backpressure`，项目�
 - `SymbolStore`：按 ID 读取代码元素；
 - `PostingIndex`：精确 term 和字段级 postings；
 - `ExpansionTable`：构建期接地映射与语言/框架事实；
+- 语言扩展的目标范围在接地与执行中统一过滤；旧索引缺语言字段时按原 Java 默认读取；
 - `EdgeStore`：代码图；
 - `Judge`：有 LLM 时注入真实 judge，否则使用 `NullJudge`。
 

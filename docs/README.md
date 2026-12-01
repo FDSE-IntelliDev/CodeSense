@@ -3,6 +3,9 @@
 | 文档 | 什么时候看 |
 |---|---|
 | [current-search-pipeline.md](current-search-pipeline.md) | **当前流程**：init、lexical、planned、codegen、共享收尾与降级 |
+| [planned-strategy.md](planned-strategy.md) | **planned 详解**：结构化理解、术语接地、统计校验、计划生成执行、目标约束与降级 |
+| [Python language adapter 设计](superpowers/specs/2026-11-29-python-language-adapter-design.md) | **首版已实现**：tree-sitter 容错解析、Python 声明与关系、TaskFlow 接入 |
+| [Python language adapter 实施计划](superpowers/plans/2026-11-29-python-language-adapter.md) | 11 项任务已实施，含复审修复、TaskFlow 离线证据及既有测试失败说明 |
 | [TODO.md](TODO.md) | **接下来做什么**：当前实现基线、优先级、依赖关系与分阶段验收标准 |
 | [../ARCHITECTURE.md](../ARCHITECTURE.md) | **入组第一天读**。分层规则、各层职责、planner/executor 契约 |
 | [design/](design/) | **下一版设计**：把 query 编译成 QL 脚本（算子编排）。初稿，未实现 |
@@ -11,6 +14,9 @@
 | [semql-report.md](semql-report.md) | SemQL 2.0 的完整方案报告 |
 | [search-strategy-codegraph.md](search-strategy-codegraph.md) | CodeGraph 的多级降级 + 多信号重排序策略 |
 | [../evaluation/codegraph/README.md](../evaluation/codegraph/README.md) | CodeGraph search baseline 运行参数、隔离目录与结果查看 |
+| [../evaluation/README.md](../evaluation/README.md) | 轨迹 query 挖掘入口、数据源切换、统一事件缓存和搜索评测 |
+| [superpowers/specs/2026-11-27-trace-event-evidence-cache-design.md](superpowers/specs/2026-11-27-trace-event-evidence-cache-design.md) | Trace 事件解析缓存、向后取证与 query 的七区块上下文 |
+| [superpowers/plans/2026-11-27-trace-event-evidence-cache-validation.md](superpowers/plans/2026-11-27-trace-event-evidence-cache-validation.md) | 本轮实施、回归检查与 12 条轨迹 / 85 个 episode 的离线回放 |
 | [superpowers/specs/2026-11-01-codegraph-search-baseline-design.md](superpowers/specs/2026-11-01-codegraph-search-baseline-design.md) | CodeGraph 原生 CLI、独立索引、命令计时与共享评分契约 |
 | [superpowers/plans/2026-11-01-codegraph-search-baseline.md](superpowers/plans/2026-11-01-codegraph-search-baseline.md) | CodeGraph baseline 的五项实现任务及验收记录 |
 | [schemas/](schemas/) | 某个产物文件的数据结构，以及改它要同步动哪些函数 |

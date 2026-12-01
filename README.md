@@ -98,7 +98,8 @@ repo/commit 源码缓存；CodeGraph 索引独立放在项目的 `.codegraph/`�
 codesense/
 ├── lang/              怎么"读"一门语言        ← 扩展点
 │   ├── base.py          Language 协议 + Declaration / Invocation / AnnotationUse
-│   └── java/            scanner（tree-sitter）/ annotations / frameworks
+│   ├── java/            scanner（tree-sitter）/ annotations / frameworks
+│   └── python/          scanner / scopes / decorators / bindings / relations
 ├── text/              词怎么工作（语言无关）
 │   ├── split.py         Splitter：delimiter + Viterbi 复合词切分
 │   └── corpus.py        声明 → 训练语料
@@ -114,7 +115,7 @@ codesense/
 │   └── script.py        白名单闸门 + 步数预算
 ├── llm/               模型适配器（llm → ql 单向依赖）
 ├── index.py           产物"是"什么（存取 + to_context）
-├── search.py          三条查询路径
+├── search.py          四条查询路径
 ├── project.py         主类
 └── cli.py             命令行（只解析参数）
 
@@ -148,20 +149,44 @@ LANGUAGES.register(GoLanguage())
 `tests/unit/lang/test_registry.py` 在测试文件里现场定义一个玩具语言并索引它，
 **没动 indexing 一行**。这条测试哪天要改 indexing 才能过，就说明扩展点失效了。
 
-目前内置的 adapter 只有 **Java**（tree-sitter）。
+目前内置 **Java 和 Python** adapter，均使用 tree-sitter；现有 init/Project API 默认扫描
+仓库中两种语言，不要求安装或 import 目标项目的依赖。
+
+Python 支持模块/嵌套函数、类、方法、模块变量、类属性和 decorator。源码局部损坏时保留
+能确认的声明，结果通过 `parse_status="recovered"`、`why` 和 notes 披露不完整性；缺 grammar
+属于依赖故障，构建会报错，不发布一个空 Python 索引。`qualified_name` 是文件内限定名，
+例如 `Service.run`，`container` 保留 lexical owner。
+
+Python 的 annotation postings 表示 decorator 使用，类型提示进入 signature/引用。
+确认绑定后才生成 staticmethod/classmethod/property/abstractmethod 等 modifier；框架派生规则
+按目标语言隔离。`function` target 包含模块函数和方法，`method` 不包含模块函数，`variable`
+包含模块变量与字段。动态导入、运行时重绑定、完整 MRO、复杂接收者类型推断不在首版范围内。
+
+旧 v3 Java 索引可继续读取；需要重建已有普通索引才能获得新增 Python 能力。评测入口会按
+整批 repo/commit 的语言需求及 parser 能力版本判断缓存是否需要重建。离线核验入口为
+`scripts/validate_python_adapter.py`；先编辑顶部路径参数，输出必须位于输入快照之外且不能覆盖已有报告。
+详见 [设计](docs/superpowers/specs/2026-11-29-python-language-adapter-design.md)和
+[实施记录](docs/superpowers/plans/2026-11-29-python-language-adapter.md)。
 
 ---
 
-## 三条查询路径
+## 四条查询路径
 
-| 路径 | R@100 | 说明 |
+| 路径 | 历史 R@100 | 说明 |
 |---|---|---|
-| `codegen` | 55–58% | 把算子 spec 和**带 df 的词表**给模型，它自己写脚本。唯一能表达控制流的 |
+| `codegen` | 55–58% | 原始 query、算子 spec 和规模信息直接生成脚本，不提供项目词表；支持控制流 |
+| `ultra-codegen` | 未评测 | 先复用 planned 的结构化理解，再把 query 与理解结果交给现有 codegen 生成和执行脚本 |
 | `planned` | 50–52% | 模型只做 NLP，统计定结构与顺序。计划可在执行前检视 |
 | `lexical` | — | 不用模型。查询自己的词 + 接地表。没有 key 时跑的就是它 |
 
-任何一条失败都**降级**到 lexical 而不是抛异常——一次 401 就让搜索死掉，
-比悄悄少做一点更糟。
+ultra-codegen 是独立 route，不是 codegen 开关：`project.search(query, route="ultra-codegen")`。
+正常为理解、生成两轮模型阶段；理解复用代表词表、Pydantic schema 和有限修复，脚本生成不附原词表。
+关键词/关系只作提议；调用方显式 target 优先，否则保留抽取 targets（包括空列表）。
+理解失败退回普通 codegen；脚本生成/执行失败最终降级 lexical，保留失败脚本、理解记录与诊断。
+原三条路径的默认行为不变，API/CLI 默认仍为 codegen；上表历史数字不是本次 Top20 的评测结果。
+
+两个脚本型 route 共用候选 Top20、静态修复及 lexical 去重补齐；公开 limit 为 0..20。
+开启 judge 时复用原 intent 与新增候选判断规则，执行开始后不盲目重试付费脚本。
 
 对照基线：只用查询里的字面词，R@100 是 **0%**。
 
@@ -194,7 +219,7 @@ netty 实测：**21 秒**，42 221 符号、603 733 posting、120 322 边。
 
 | 用途 | 依赖 |
 |---|---|
-| LLM 查询路径（codegen / planned / intent） | 一个 OpenAI 兼容端点 + key |
+| LLM 查询路径（codegen / ultra-codegen / planned / intent） | 一个 OpenAI 兼容端点 + key |
 | 向量接地（`--strategy vectors`） | `gensim` + 一份 fastText `.bin`（如 `cc.en.300.bin`，7 GB，约 8 GB 内存） |
 | 轻量微调（`--strategy finetune`） | 100～300MB 紧凑基础包，默认 2GB 内存预算 |
 | 完整初始化（`--finetune-profile full_force`） | 完整 fastText 只在子进程加载，导出后训练紧凑 Word2Vec |
