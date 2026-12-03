@@ -50,6 +50,13 @@ class JavaLanguage:
     #: "how do I use this", which is not what a code search is asking.
     skip_parts = ("/test/", "/tests/", "/generated/", "/target/", "/build/", "/example/")
 
+    @property
+    def source_rules(self):
+        """Keep only Java-specific defaults; shared directories live in source scope."""
+        from codesense.source.models import SourceRules
+
+        return SourceRules(directories=("example",))
+
     #: Parameters are excluded deliberately: they are enormously numerous and
     #: almost never queried on their own, and indexing them would roughly
     #: double the postings for nothing.

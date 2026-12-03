@@ -56,3 +56,10 @@ def accepts_python_path(path: str) -> bool:
         and not is_test_source(path)
         and not _PYTHON_IGNORED_DIRS.intersection(relative.parts[:-1])
     )
+
+
+def python_source_rules():
+    """Index-only declarations; evaluation keeps the legacy classifiers above."""
+    from codesense.source.models import SourceRules
+
+    return SourceRules(files=("test_*.py", "*_test.py", "test.py", "conftest.py"))

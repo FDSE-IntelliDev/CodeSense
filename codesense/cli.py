@@ -79,6 +79,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def _init(args: argparse.Namespace) -> int:
     from codesense.project import Project
+    from codesense.source.models import SourcePolicy
+
+    try:
+        source_policy = SourcePolicy(
+            include=tuple(args.include),
+            exclude=tuple(args.exclude),
+            submodules=args.submodules,
+            prepare_timeout=args.prepare_timeout,
+            git_timeout=args.git_timeout,
+            max_depth=args.max_depth,
+            max_modules=args.max_modules,
+            retries=args.retries,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
 
     source = args.path.expanduser().resolve()
     if not source.is_dir():
@@ -107,6 +123,7 @@ def _init(args: argparse.Namespace) -> int:
         allow_unsafe_full=args.allow_unsafe_full,
         preserve_full_model=args.preserve_full_model,
         strict_profile=args.strict_profile,
+        source_policy=source_policy,
     )
     print(f"\n{project.describe()}")
     print('\nnow try:  codesense query "..."')
@@ -182,6 +199,15 @@ def _info(args: argparse.Namespace) -> int:
     print(f"edges      {meta.edges:,}")
     print(f"vocabulary {len(index.vocabulary()):,}")
     print(f"grounded   {meta.grounded_terms:,} general words")
+    scope = index.payload.get("source_scope")
+    if scope is None:
+        print("scope      not recorded; rebuild to apply current source rules")
+    else:
+        print(f"scope      {scope['selected_files']} files · {scope['policy_version']}")
+        for module in scope.get("modules", ()):
+            print(f"module     {module['path']}: {module['status']}")
+        for diagnostic in scope.get("diagnostics", ()):
+            print(f"scope note {diagnostic['path']}: {diagnostic['code']}: {diagnostic['message']}")
     if args.terms:
         print("\ncommonest terms (term:df)")
         for term, df in index.vocabulary(args.terms):
@@ -220,6 +246,22 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", metavar="{init,query,info}")
 
     init = sub.add_parser("init", help="index a repository")
+    from codesense.source.models import SourcePolicy
+
+    defaults = SourcePolicy()
+    init.add_argument("--include", action="append", default=[], metavar="PATTERN")
+    init.add_argument("--exclude", action="append", default=[], metavar="PATTERN")
+    init.add_argument(
+        "--submodules", choices=("fetch", "local", "ignore"), default=defaults.submodules
+    )
+    for flag, name, value_type in (
+        ("source-timeout", "prepare_timeout", float),
+        ("git-timeout", "git_timeout", float),
+        ("submodule-max-depth", "max_depth", int),
+        ("submodule-max-count", "max_modules", int),
+        ("submodule-retries", "retries", int),
+    ):
+        init.add_argument(f"--{flag}", dest=name, type=value_type, default=getattr(defaults, name))
     init.add_argument(
         "path",
         nargs="?",

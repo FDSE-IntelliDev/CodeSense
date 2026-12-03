@@ -36,6 +36,38 @@ codesense query "..." --why                # 每条结果下面挂上证据
 建索引**不需要**编译目标项目、不需要 LSP、不需要模型文件。
 查询**没有 API key 也能跑**，自动降级到不用模型的 lexical 路径。
 
+索引范围以现有本地源码为基础，无 `.git` 也能工作。默认排除 vendor、虚拟环境、缓存、
+测试和构建产物等目录；Java 的 example 和 Python 测试文件名另有语言规则。
+`.gitignore` 的反向规则可以放行默认排除，例如 `!vendor/`；若只需一个模块，可写：
+
+```gitignore
+vendor/*
+!vendor/infogami/
+```
+
+这只打开 infogami 分支；内部 `.venv`、build、tests 仍过滤。路径也可通过
+`codesense init ./repo --include vendor/infogami/ --exclude scratch/` 指定。
+目录 include 解除目标及通路上实际生效的阻挡，因此 `*`、`vendor/*`、`vendor/**` 都可按目标
+放行；目标以下新命中的默认目录规则、独立文件规则和子目录 `.gitignore` 继续生效。
+例如 `*`、`!*/`、`!*.py` 已允许目录进入，include 不会额外取消文件白名单。
+默认共享目录规则现在适用于所有语言，包括原 Java 规则没有排除的 vendor/环境目录。
+索引范围规则对 tracked/untracked 一致，不改变评估的既有分类和评分规则。
+已验证的嵌套仓库按自己的规则裁决：父仓库反向规则不覆盖子仓库自身明确排除，用户可用
+CLI include 覆盖软约束；子模块身份本身不豁免默认黑名单。仅作为通路的目录不加载内部规则。
+
+默认 `--submodules fetch` 会利用 Git 元信息补齐范围内缺失的子模块到记录的 commit。
+只有路径不存在或完全为空才初始化；已有源码、HEAD 和本地修改不覆盖，不运行项目脚本。
+离线索引使用 `codesense init ./repo --submodules local`；`ignore` 则排除已知子模块。
+元信息缺失时直接索引本地文件，不猜版本。补全失败会输出路径/原因并保留可索引源码，
+报告随索引保存，`codesense info` 和后续查询可见必要警告；查询不联网补全。
+更改范围规则后需 `codesense init ./repo --force` 重建，旧索引不会自动增加文件。
+新建索引的范围策略版本为 `source-scope:2`；旧报告保留原版本，索引存储格式不变。
+禁止的传输报告 `transport_denied`，URL/pin 不足报告 `metadata_insufficient`，二者均不占
+初始化名额；只有实际启动初始化才计数，重试只计一次。损坏 Git 元数据仍保留现有源码，
+诊断结合本地内容判断是否缺失，并保持进度回调和持久报告一致。
+评估脚本本轮未增加策略参数；若它触发默认构建，同样会采用 fetch。离线调用方需明确
+传入 local 策略或提前准备符合 runner 复用条件的索引，不能假定下载器已补齐子模块。
+
 用 Python API：
 
 ```python
@@ -96,6 +128,7 @@ repo/commit 源码缓存；CodeGraph 索引独立放在项目的 `.codegraph/`�
 
 ```
 codesense/
+├── source/            源码范围、文件发现及可选 Git 补全（语言无关）
 ├── lang/              怎么"读"一门语言        ← 扩展点
 │   ├── base.py          Language 协议 + Declaration / Invocation / AnnotationUse
 │   ├── java/            scanner（tree-sitter）/ annotations / frameworks
@@ -123,6 +156,7 @@ legacy/                重写前的实现（只读归档，不参与构建/lint/
 ```
 
 依赖方向单向：`indexing` 用 `lang` / `text` / `ql` 的类型，反过来都不认识。
+`source` 是中性的源码输入层，可由 text/lang/indexing 使用，不反向依赖这些层。
 
 ---
 

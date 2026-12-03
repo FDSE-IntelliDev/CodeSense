@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +40,10 @@ from codesense.lang.base import (
     RelationContext,
     ScanResult,
 )
-from codesense.text.corpus import corpus_sentences, source_files
+from codesense.source.discovery import source_spec
+from codesense.source.models import SourceFile, SourcePolicy, SourceProgress
+from codesense.source.prepare import prepare_sources
+from codesense.text.corpus import corpus_sentences
 from codesense.text.split import Splitter, split_identifier
 
 __all__ = ["BuildResult", "Stats", "build_index"]
@@ -115,6 +118,9 @@ def build_index(
     segment: bool = True,
     progress: Callable[[int, int], None] | None = None,
     corpus_observer: Callable[[str, Sequence[Sequence[str]]], None] | None = None,
+    source_policy: SourcePolicy | None = None,
+    source_progress: SourceProgress | None = None,
+    excluded_roots: Sequence[Path] = (),
 ) -> BuildResult:
     """Scan a repository into an index payload and a training corpus.
 
@@ -128,6 +134,18 @@ def build_index(
         languages = [LANGUAGES.get(name) for name in LANGUAGES.names()]
     if not languages:
         raise ValueError("no language adapters available; cannot index anything")
+
+    policy = source_policy or SourcePolicy()
+    inventory = prepare_sources(
+        root,
+        tuple(source_spec(language) for language in languages),
+        policy=policy,
+        excluded_roots=excluded_roots,
+        progress=source_progress,
+    )
+    language_sources: dict[str, list[SourceFile]] = {}
+    for file in inventory.files:
+        language_sources.setdefault(file.language, []).append(file)
 
     stats = Stats()
     symbols: list[dict[str, Any]] = []
@@ -155,6 +173,7 @@ def build_index(
             stats,
             progress,
             corpus_observer,
+            language_sources.get(language.name, ()),
         )
 
     # File Elements follow every declaration so existing declaration IDs stay
@@ -260,6 +279,7 @@ def build_index(
     stats.postings = postings.count()
     return BuildResult(
         payload={
+            "source_scope": {**asdict(inventory.report), "policy": asdict(policy)},
             "symbols": symbols,
             "postings": flat,
             "edges": edges,
@@ -302,8 +322,10 @@ def _scan_language(
     stats: Stats,
     progress: Callable[[int, int], None] | None,
     corpus_observer: Callable[[str, Sequence[Sequence[str]]], None] | None,
+    files: Sequence[SourceFile],
 ) -> None:
-    for path in source_files(root, language):
+    for file in files:
+        path = root / file.path
         stats.files += 1
         relative = path.relative_to(root).as_posix()
         try:

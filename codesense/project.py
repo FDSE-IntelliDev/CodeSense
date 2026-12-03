@@ -33,9 +33,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from codesense.index import Index, IndexMeta
+from codesense.index import _EXPANSION_FILE, _INDEX_FILE, _META_FILE, Index, IndexMeta
 from codesense.lang import adapter_versions
 from codesense.search import SearchResult, representative_vocabulary, search
+from codesense.source.models import SourcePolicy, SourceProgress
 
 __all__ = ["Project"]
 
@@ -111,6 +112,8 @@ class Project:
         name: str = "",
         commit: str = "",
         verbose: bool = True,
+        source_policy: SourcePolicy | None = None,
+        source_progress: SourceProgress | None = None,
         **grounding: Any,
     ) -> Project:
         """Scan a repository and build an index.
@@ -137,7 +140,7 @@ class Project:
             raise NotADirectoryError(f"{source} is not a directory")
         project_name = name or source.name
         target = _default_dir(source) if isinstance(index_dir, _Default) else index_dir
-        destination = Path(target).expanduser() if target is not None else None
+        destination = Path(target).expanduser().resolve() if target is not None else None
 
         temporary: TemporaryDirectory[str] | None = None
         corpus: CorpusStore | None = None
@@ -161,11 +164,27 @@ class Project:
 
         report = _reporter(verbose)
         report(f"scanning {source} ...")
+        excluded = ()
+        if destination == source:
+            # The root itself is source, only the three actual artifacts are output.
+            excluded = tuple(source / name for name in (_INDEX_FILE, _META_FILE, _EXPANSION_FILE))
+        elif destination is not None and destination.is_relative_to(source):
+            excluded = (destination,)
         result = build_index(
             source,
             progress=lambda files, symbols: report(f"  {files} files, {symbols} symbols ..."),
             corpus_observer=corpus.append if corpus is not None else None,
+            source_policy=source_policy,
+            source_progress=source_progress,
+            excluded_roots=excluded,
         )
+        for diagnostic in result.payload.get("source_scope", {}).get("diagnostics", ()):
+            _log.warning(
+                "source scope: %s: %s: %s",
+                diagnostic["path"],
+                diagnostic["code"],
+                diagnostic["message"],
+            )
         stats = result.stats
         report(
             f"  {stats.files} files -> {stats.symbols:,} symbols, "
@@ -251,7 +270,7 @@ class Project:
         **kwargs: Any,
     ) -> SearchResult:
         """Run a query, printing stage progress unless ``trace=False``."""
-        return search(
+        result = search(
             query,
             self.context,
             project=self.index.meta.project,
@@ -263,6 +282,14 @@ class Project:
             trace=trace,
             **kwargs,
         )
+        # Persisted scope warnings remain visible even when a query has no hits.
+        for diagnostic in self.index.payload.get("source_scope", {}).get("diagnostics", ()):
+            note = (
+                f"source scope: {diagnostic['path']}: {diagnostic['code']}: {diagnostic['message']}"
+            )
+            if note not in result.notes:
+                result.notes.append(note)
+        return result
 
     @property
     def context(self) -> Any:

@@ -52,6 +52,13 @@ class PythonLanguage:
         """Filter tests and non-project Python source from corpus discovery."""
         return accepts_python_path(path)
 
+    @property
+    def source_rules(self):
+        """Publish overridable index scope without changing legacy classifiers."""
+        from codesense.lang.paths import python_source_rules
+
+        return python_source_rules()
+
     def expansions(self) -> Mapping[str, Sequence[tuple[str, float, str]]]:
         """Python supplies no default framework expansions."""
         return {}
