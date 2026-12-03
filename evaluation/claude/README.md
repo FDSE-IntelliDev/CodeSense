@@ -50,7 +50,15 @@ OUTPUT = "evaluation/claude/outputs/claude-evaluation.json"
 - 不设置 tools/allowedTools 白名单。精确禁用
   `WebSearch,WebFetch,Bash,PowerShell,Agent,Task,mcp__*,Edit,Write,NotebookEdit`。
   restricted 自身也关闭代码执行工具，实际工具能力需在固定 CLI 上验证。
-- 子模块和未物化 LFS pointer 首期明确拒绝，不把缺失内容伪装成完整项目；导出不受 export-ignore 影响。
+- 准备阶段递归导出子模块：每层目标 commit 的 `.gitmodules` 决定地址，gitlink 决定固定 commit，
+  不使用子模块最新 HEAD。多层相对地址按父仓库 URL 解析，同一 URL＋commit 在本次准备中只下载一次。
+  主仓库和子模块都使用 no-checkout/object 导出，不运行 checkout filters、项目脚本或 hooks；
+  子模块源码位于快照的原相对路径，最终不包含各层 `.git`，所有 query 只读复用。
+- manifest v2 与报告的 snapshots.submodules 记录每个子模块的 path/url/commit；合法旧 v1
+  快照仍可复用。模块下载、固定版本或元信息失败时不发布部分快照；未物化 LFS pointer 仍拒绝。
+  导出不受 export-ignore 影响，完整准备共享同一超时预算。网络下载仅属于准备阶段，不放宽 agent 工具。
+- runner 保留 gold 文件存在性检查。构建 benchmark 时的有效答案在同版本完整快照中应可见；
+  该检查仍用于发现版本或快照准备异常，不改变答案及评分口径。
 
 这些是 agent 工具权限与状态边界，不等于对 CLI 整个进程的 OS 挂载隔离。CLI 仍需访问程序文件
 并连接模型 API。真实越界读取拒绝需通过 CLI 契约测试验证，不能以 fake CLI 单测代替。

@@ -1,5 +1,12 @@
 # CodeSense Changelog
 
+## 2026-12-03 — Claude 递归固定版本子模块快照
+
+- Claude 准备阶段不再因普通 Git 子模块拒绝项目；按目标版本 .gitmodules 地址与 gitlink pin 递归下载并导出，支持多层相对地址和同 URL/commit 的本轮下载复用。
+- 沿用 no-checkout blob 导出、只读快照和边界校验，不运行项目 checkout filters/hooks，不放宽 Claude 模型、工具、记忆或网络权限。
+- 新 manifest v2 和报告记录子模块身份，旧 v1 快照仍校验复用；任何必要模块准备失败不发布半成品，runner 的 gold 存在性检查和评分规则保留。
+- 增加固定旧 pin、嵌套模块、地址版本、失败/超时、缓存复用及 gold 可达性的本地离线回归，不调用真实 Claude。
+
 ## 2026-12-03 — 源码范围审核修复
 
 - 复用公开 GitIgnoreSpec 匹配接口，区分仓库规则域；修复文件白名单及父仓库放行覆盖子仓库目录排除的问题，不依赖内部正则标记。

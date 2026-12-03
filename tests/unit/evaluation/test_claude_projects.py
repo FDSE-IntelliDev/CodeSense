@@ -1,6 +1,7 @@
 """Source snapshots must be versioned, complete, immutable and safe to reuse."""
 
 import fcntl
+import json
 import subprocess
 from pathlib import Path
 
@@ -31,6 +32,225 @@ def setup_manager(tmp_path, monkeypatch):
         data_root=data, projects_dir=data / "projects", prepare_timeout=10, lock_timeout=1
     )
     return manager, first, second, calls
+
+
+def git(root, *args):
+    """Local fixture commands never contact a remote service."""
+    return subprocess.check_output(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.invalid",
+            *args,
+        ],
+        stderr=subprocess.PIPE,
+        text=True,
+    ).strip()
+
+
+def add_module(root, path, url, pin):
+    """Commit a gitlink without checking the child out in the parent fixture."""
+    with (root / ".gitmodules").open("a") as stream:
+        stream.write(f'[submodule "{path}"]\n path = {path}\n url = {url}\n')
+    git(root, "add", ".gitmodules")
+    git(root, "update-index", "--add", "--cacheinfo", f"160000,{pin},{path}")
+    git(root, "commit", "-qm", "module")
+    return git(root, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_recursive_modules_export_pinned_source_and_reuse(tmp_path, monkeypatch, nested):
+    from evaluation.claude import projects
+    from evaluation.retrieval_metrics import gold_problems, primary_gold_invalid
+
+    manager, _, _, calls = setup_manager(tmp_path, monkeypatch)
+    child = tmp_path / "child"
+    first, _ = git_seed(child)
+    remotes = {"https://github.com/example/child.git": child}
+    child_pin = first
+    if nested:
+        leaf = tmp_path / "leaf"
+        leaf_pin, _ = git_seed(leaf)
+        remotes["https://github.com/example/leaf.git"] = leaf
+        child_pin = add_module(child, "nested/leaf", "../leaf.git", leaf_pin)
+    expected = git(child, "show", f"{child_pin}:src/A.java")
+    commit = add_module(tmp_path / "seed", "vendor/dep", "../child.git", child_pin)
+    # Default branch changes after the selected parent commit must not change its mapping.
+    git(
+        tmp_path / "seed",
+        "config",
+        "--file",
+        ".gitmodules",
+        "submodule.vendor/dep.url",
+        "https://wrong.invalid/latest",
+    )
+    git(tmp_path / "seed", "commit", "-am", "later URL")
+    downloads = []
+
+    def clone(url, destination, timeout):
+        downloads.append(url)
+        subprocess.run(
+            ["git", "clone", "--no-checkout", str(remotes[url]), str(destination)],
+            check=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+
+    monkeypatch.setattr(projects, "_clone_submodule", clone)
+    info = manager.prepare("example/demo", commit)
+    assert (info.root / "vendor/dep/src/A.java").read_text().strip() == expected
+    assert info.submodules[0].commit == child_pin
+    assert len(info.submodules) == (2 if nested else 1)
+    assert not list(info.root.rglob(".git"))
+    assert not ((info.root / "vendor/dep/src/A.java").stat().st_mode & 0o222)
+    if nested:
+        assert (info.root / "vendor/dep/nested/leaf/src/A.java").is_file()
+    assert downloads == list(remotes)
+    manifest = manager.data_root / ".metadata" / f"example__demo__{commit}.json"
+    assert json.loads(manifest.read_text())["schema_version"] == 2
+    manager.reset_run_cache()
+    assert manager.prepare("example/demo", commit).submodules == info.submodules
+    assert downloads == list(remotes)
+    assert calls == ["example/demo"]
+    answers = [{"file": "vendor/dep/src/A.java", "functions": []}]
+    problems = gold_problems({"answer": answers}, info.root)
+    assert not primary_gold_invalid(answers, problems)
+
+
+def test_module_clone_failure_does_not_publish_partial_snapshot(tmp_path, monkeypatch):
+    from evaluation.claude import projects
+    from evaluation.claude.models import ClaudeError
+
+    manager, _, _, _ = setup_manager(tmp_path, monkeypatch)
+    child = tmp_path / "child"
+    pin, _ = git_seed(child)
+    commit = add_module(tmp_path / "seed", "dep", "https://example.invalid/child.git", pin)
+    monkeypatch.setattr(
+        projects, "_clone_submodule", lambda *a, **k: (_ for _ in ()).throw(OSError("offline"))
+    )
+    with pytest.raises(ClaudeError):
+        manager.prepare("example/demo", commit)
+    assert not (manager.projects_dir / f"example__demo__{commit}").exists()
+
+
+def test_same_module_pin_is_downloaded_once_at_multiple_paths(tmp_path, monkeypatch):
+    from evaluation.claude import projects
+
+    manager, _, _, _ = setup_manager(tmp_path, monkeypatch)
+    child = tmp_path / "child"
+    pin, _ = git_seed(child)
+    add_module(tmp_path / "seed", "a", "../child.git", pin)
+    commit = add_module(tmp_path / "seed", "b", "../child.git", pin)
+    calls = []
+
+    def clone(url, destination, timeout):
+        calls.append(url)
+        subprocess.run(
+            ["git", "clone", "--no-checkout", str(child), str(destination)],
+            check=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+
+    monkeypatch.setattr(projects, "_clone_submodule", clone)
+    info = manager.prepare("example/demo", commit)
+    assert (info.root / "a/src/A.java").read_bytes() == (info.root / "b/src/A.java").read_bytes()
+    assert len(calls) == 1
+
+
+def test_module_timeout_keeps_prepare_timeout_status(tmp_path, monkeypatch):
+    from evaluation.claude import projects
+    from evaluation.claude.models import ClaudeError
+
+    manager, first, _, _ = setup_manager(tmp_path, monkeypatch)
+    commit = add_module(tmp_path / "seed", "dep", "https://example.invalid/dep", first)
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("git clone", 1)
+
+    monkeypatch.setattr(projects, "_clone_submodule", timeout)
+    with pytest.raises(ClaudeError) as captured:
+        manager.prepare("example/demo", commit)
+    assert captured.value.kind == "prepare_timeout"
+    assert not (manager.projects_dir / f"example__demo__{commit}").exists()
+
+
+def test_old_v1_manifest_without_modules_still_reuses(tmp_path, monkeypatch):
+    manager, first, _, calls = setup_manager(tmp_path, monkeypatch)
+    info = manager.prepare("example/demo", first)
+    manifest = manager.data_root / ".metadata" / f"example__demo__{first}.json"
+    body = json.loads(manifest.read_text())
+    body["schema_version"] = 1
+    body.pop("submodules", None)
+    manifest.write_text(json.dumps(body))
+    manager.reset_run_cache()
+    reused = manager.prepare("example/demo", first)
+    assert reused.reused
+    assert reused.root == info.root
+    assert reused.submodules == ()
+    assert calls == ["example/demo"]
+
+
+def test_v2_manifest_requires_submodule_identity_field(tmp_path, monkeypatch):
+    from evaluation.claude.models import ClaudeError
+
+    manager, first, _, calls = setup_manager(tmp_path, monkeypatch)
+    manager.prepare("example/demo", first)
+    manifest = manager.data_root / ".metadata" / f"example__demo__{first}.json"
+    body = json.loads(manifest.read_text())
+    del body["submodules"]
+    manifest.write_text(json.dumps(body))
+    manager.reset_run_cache()
+    with pytest.raises(ClaudeError) as captured:
+        manager.prepare("example/demo", first)
+    assert captured.value.kind == "snapshot_mismatch"
+    assert calls == ["example/demo"]
+
+
+@pytest.mark.parametrize("names", [("caf\u00e9.py", "cafe\u0301.py"), (".GiT/config",)])
+def test_export_rejects_filesystem_aliases_before_writing(tmp_path, monkeypatch, names):
+    from evaluation.claude import projects
+    from evaluation.claude.models import ClaudeError
+
+    oid = "a" * 40
+    listing = b"".join(f"100644 blob {oid}\t{name}\0".encode() for name in names)
+    monkeypatch.setattr(projects, "_git", lambda *args, **kwargs: listing)
+
+    def batch(argv, *, stdout, **kwargs):
+        for object_id in kwargs["input"].splitlines():
+            stdout.write(object_id + b" blob 1\nA\n")
+
+    monkeypatch.setattr(projects.subprocess, "run", batch)
+    source = tmp_path / "source"
+    source.mkdir()
+    with pytest.raises(ClaudeError) as captured:
+        projects._export(tmp_path, source, "b" * 40, tmp_path, float("inf"))
+    assert captured.value.kind == "snapshot_unsupported_content"
+    assert not list(source.iterdir())
+
+
+@pytest.mark.parametrize(
+    "field,value", [("path", "../outside"), ("commit", "bad"), ("url", "file:///tmp/dep")]
+)
+def test_corrupt_module_identity_is_snapshot_mismatch(tmp_path, monkeypatch, field, value):
+    from evaluation.claude.models import ClaudeError
+
+    manager, first, _, _ = setup_manager(tmp_path, monkeypatch)
+    manager.prepare("example/demo", first)
+    manifest = manager.data_root / ".metadata" / f"example__demo__{first}.json"
+    body = json.loads(manifest.read_text())
+    module = {"path": "src", "url": "https://host/dep", "commit": first}
+    module[field] = value
+    body["submodules"] = [module]
+    manifest.write_text(json.dumps(body))
+    manager.reset_run_cache()
+    with pytest.raises(ClaudeError) as captured:
+        manager.prepare("example/demo", first)
+    assert captured.value.kind == "snapshot_mismatch"
 
 
 def test_download_once_reuse_across_queries_and_runs(tmp_path, monkeypatch):

@@ -58,6 +58,15 @@ class ClaudeRuntime:
 
 
 @dataclass(frozen=True)
+class SnapshotSubmodule:
+    """A recursively exported module, identified by its parent tree's gitlink."""
+
+    path: str
+    url: str
+    commit: str
+
+
+@dataclass(frozen=True)
 class SnapshotInfo:
     """Verified immutable source identity, with preparation costs separated."""
 
@@ -67,6 +76,7 @@ class SnapshotInfo:
     manifest_sha256: str
     reused: bool
     prepare_elapsed: float
+    submodules: tuple[SnapshotSubmodule, ...] = ()
 
 
 @dataclass(frozen=True)
