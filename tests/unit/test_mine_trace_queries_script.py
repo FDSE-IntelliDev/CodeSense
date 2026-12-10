@@ -508,6 +508,13 @@ def test_open_swe_mining_writes_final_query_directly(tmp_path: Path, monkeypatch
             {"tasks": [{"event_ids": [1, 2], "summary": "Determine policy application"}]},
             {
                 "task_index": 0,
+                "exploratory": True,
+                "goal_focus": "Understand how default policies affect startup settings.",
+                "actions": [],
+                "findings": [],
+            },
+            {
+                "task_index": 0,
                 "status": "valid",
                 "query": "How default policies affect startup settings",
                 "reason": "The issue identifies startup and policy consistency.",
@@ -524,7 +531,9 @@ def test_open_swe_mining_writes_final_query_directly(tmp_path: Path, monkeypatch
     monkeypatch.setattr(
         query_mining,
         "OpenAIQueryGenerator",
-        lambda config: SimpleNamespace(generate=lambda prompt: json.dumps(next(responses))),
+        lambda config, **kwargs: SimpleNamespace(
+            generate=lambda prompt: json.dumps(next(responses))
+        ),
     )
     output_path = tmp_path / "queries.jsonl"
     monkeypatch.setattr(module, "SOURCE", "open-swe")
@@ -541,6 +550,11 @@ def test_open_swe_mining_writes_final_query_directly(tmp_path: Path, monkeypatch
     assert row["answer"][0]["file"] == java
     assert row["answer"][0]["functions"] == ["applyPolicy"]
     assert row["provenance"]["first_search_event_index"] == 1
+    assert row["provenance"]["context_prompt_version"] == module.CONTEXT_PROMPT_VERSION
+    assert (
+        row["provenance"]["goal_focus"]
+        == "Understand how default policies affect startup settings."
+    )
 
 
 def test_manual_taskflow_settings_apply_issue_limit_before_mining(
@@ -564,6 +578,7 @@ def test_manual_taskflow_settings_apply_issue_limit_before_mining(
         assert output == queries
         assert kwargs["limit"] == 0
         assert kwargs["query_mode"] == "sequential"
+        assert kwargs["context_prompt_version"] == module.CONTEXT_PROMPT_VERSION
         assert kwargs["evidence_prompt_version"] == module.EVIDENCE_PROMPT_VERSION
         assert kwargs["max_task_context_chars"] == module.MAX_TASK_CONTEXT_CHARS
         assert kwargs["followup_assistant_messages"] == module.FOLLOWUP_ASSISTANT_MESSAGES
@@ -679,3 +694,75 @@ def test_sequential_summary_counts_extraction_pairs_once(tmp_path, monkeypatch):
     assert summary["evidence_stats"]["cache_hits"] == 12
     assert summary["traces"][0]["task_diagnostics"] == batch.task_diagnostics
     assert summary["traces"][0]["episode_diagnostics"] == batch.episode_diagnostics
+
+
+def test_load_llm_config_prefers_mining_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_script()
+    monkeypatch.setenv("CODESENSE_MINING_API_KEY", "mining-key")
+    monkeypatch.setenv("CODESENSE_API_KEY", "default-key")
+
+    config = module._load_llm_config()
+
+    assert config.api_key == "mining-key"
+    assert config.base_url == module.BASE_URL
+    assert config.model == module.MODEL
+    assert config.timeout == module.TIMEOUT
+
+
+def test_sequential_summary_reports_two_stage_call_breakdown(tmp_path, monkeypatch):
+    from evaluation.query_mining import MiningBatch
+
+    module = _load_script()
+    assert module.TASKFLOW_OUTPUT == "outputs/taskflow_python/codesense-task-query-v3.jsonl"
+    assert module.SEQUENTIAL_QUERY_PROMPT_VERSION == "trace-task-query-sequential-v3"
+    case = SimpleNamespace(
+        repo="org/repo",
+        base_commit="base",
+        instance_id="issue",
+        trajectory_id="trace",
+        language="python",
+    )
+    batch = MiningBatch(
+        (),
+        (),
+        1,
+        1,
+        sequential_calls=5,
+        stage1_calls=2,
+        stage2_calls=1,
+        goal_focus_rewrite_calls=1,
+        query_rewrite_calls=1,
+    )
+
+    def mine(*args, **kwargs):
+        assert kwargs["context_prompt_version"] == "context-fixture"
+        return batch
+
+    monkeypatch.setattr(module, "mine_task_queries", mine)
+    monkeypatch.setattr(module, "_grounding_for_case", lambda *a, **kw: (None, object()))
+    summary = module._run_cases(
+        (case,),
+        object(),
+        tmp_path / "queries.jsonl",
+        limit=0,
+        prompt_version="fixture",
+        dry_run=False,
+        mode="task",
+        query_mode="sequential",
+        context_prompt_version="context-fixture",
+    )
+    calls = summary["model_calls"]
+    assert calls["query_and_context"] == 5
+    assert [
+        calls[k] for k in ("stage1_context", "stage2_query", "goal_focus_rewrite", "query_rewrite")
+    ] == [2, 1, 1, 1]
+
+
+def test_load_llm_config_falls_back_to_default_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_script()
+    monkeypatch.setenv("CODESENSE_MINING_API_KEY", "   ")
+    monkeypatch.setenv("CODESENSE_API_KEY", "default-key")
+
+    config = module._load_llm_config()
+
+    assert config.api_key == "default-key"

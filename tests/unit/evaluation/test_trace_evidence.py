@@ -484,10 +484,21 @@ def test_outside_slice_usage_enters_symbol_fallback_but_not_query(tmp_path):
                         ]
                     }
                 )
-            assert prompt.startswith("Mine one code-search task")
+            if prompt.startswith("Summarize one code-search task"):
+                assert "def foo():" not in prompt and "cat pkg/a.py" not in prompt
+                return json.dumps(
+                    {
+                        "task_index": 0,
+                        "exploratory": True,
+                        "goal_focus": "Understand shared settings during startup.",
+                        "actions": [],
+                        "findings": [],
+                    }
+                )
+            assert prompt.startswith("Write one early exploratory")
             assert "def foo():" not in prompt and "cat pkg/a.py" not in prompt
-            assert "ASSISTANT EXPLANATIONS BETWEEN SEARCHES" in prompt
-            assert "NEARBY ASSISTANT SUMMARIES AFTER SEARCH RESULTS" in prompt
+            assert "ASSISTANT EXPLANATIONS BETWEEN SEARCHES" not in prompt
+            assert "NEARBY ASSISTANT SUMMARIES AFTER SEARCH RESULTS" not in prompt
             return json.dumps(
                 {
                     "task_index": 0,
@@ -513,7 +524,7 @@ def test_outside_slice_usage_enters_symbol_fallback_but_not_query(tmp_path):
         max_segmentation_prompt_chars=100000,
     )
     assert len(batch.queries) == 1
-    assert len(generator.prompts) == 3
+    assert len(generator.prompts) == 4
     assert batch.fallback_successes == 1
     query = batch.queries[0]
     assert query.answer == (CodeLocation("pkg/a.py", ("foo",)),)

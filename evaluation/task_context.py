@@ -123,6 +123,10 @@ class TraceContext:
         }
         raw = case.raw.get("trajectory")
         self.raw_messages = raw if isinstance(raw, list) else []
+        provenance = case.raw.get("provenance")
+        self.inline_text_after_call = (
+            isinstance(provenance, Mapping) and provenance.get("source") == "taskflow"
+        )
         self.search_episodes = find_search_episodes(case.events, case=case).episodes
 
     def render(
@@ -151,6 +155,13 @@ class TraceContext:
         ):
             before[previous.index] = rendered
         for event in events:
+            if event.index == cutoff and event.role.lower() == "assistant":
+                prose, action = self._split_cutoff_event(event, owned_calls)
+                if prose:
+                    before[event.index] = prose
+                if action:
+                    after[event.index] = action
+                continue
             if rendered := self._render_event(event, owned_calls):
                 target = before if event.index < cutoff else after
                 target[event.index] = rendered
@@ -227,11 +238,49 @@ class TraceContext:
             used += len(text)
         return between, followup
 
-    def _render_event(self, event: TraceEvent, owned_calls: set[str | None]) -> str:
+    def _split_cutoff_event(
+        self, event: TraceEvent, owned_calls: set[str | None]
+    ) -> tuple[str, str]:
+        """Expose same-message reasoning before the search, retaining calls only after it."""
+        calls = _event_calls(event)
+        # TaskFlow already emitted pre-call prose as a separate event. Its
+        # inline text is explicitly after the first call in Responses order.
+        if self.inline_text_after_call:
+            return "", self._render_event(event, owned_calls)
+        if event.role.lower() != "assistant" or not any(c.name.lower() != "think" for c in calls):
+            return "", self._render_event(event, owned_calls)
+        prose = self._render_event(
+            replace(
+                event,
+                text="" if not event.tool_calls and event.tool_input is None else event.text,
+                tool_name=None,
+                tool_input=None,
+                tool_call_id=None,
+                tool_calls=tuple(c for c in event.tool_calls if c.name.lower() == "think"),
+            ),
+            set(),
+        )
+        if not prose:
+            return "", self._render_event(event, owned_calls)
+        action = self._render_event(
+            replace(
+                event,
+                text="",
+                tool_input=calls[0].arguments if not event.tool_calls else event.tool_input,
+                tool_calls=tuple(c for c in event.tool_calls if c.name.lower() != "think"),
+            ),
+            owned_calls,
+            include_reasoning=False,
+        )
+        return prose, action
+
+    def _render_event(
+        self, event: TraceEvent, owned_calls: set[str | None], *, include_reasoning: bool = True
+    ) -> str:
         if event.role.lower() != "assistant":
             return render_trace_event(event)
         texts = [event.text]
-        if 0 <= event.index < len(self.raw_messages):
+        if include_reasoning and 0 <= event.index < len(self.raw_messages):
             raw = self.raw_messages[event.index]
             if isinstance(raw, Mapping) and raw.get("role") == "assistant":
                 reasoning = raw.get("reasoning_content")

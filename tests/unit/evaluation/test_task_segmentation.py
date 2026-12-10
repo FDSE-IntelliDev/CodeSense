@@ -219,4 +219,7 @@ def test_render_slice_keeps_agent_explanations_before_the_search() -> None:
     assert "Agent message" in rendered.before_search[1]
     assert "Recorded reasoning" in rendered.before_search[1]
     assert "An explicit observation" in rendered.before_search[1]
-    assert "Search-time reasoning" in rendered.during_and_after[2]
+    assert "Search-time reasoning" in rendered.before_search[2]
+    assert "rg queue" not in rendered.before_search[2]
+    assert "Search-time reasoning" not in rendered.during_and_after[2]
+    assert "rg queue" in rendered.during_and_after[2]

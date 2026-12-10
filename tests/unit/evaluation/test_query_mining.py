@@ -22,6 +22,342 @@ from evaluation.task_supervision import SupervisedTask
 from evaluation.trace_search import supervise_search_episodes
 
 
+def test_issue_problem_only_strips_requirements_and_interface_with_short_fallback():
+    problem = (
+        "Multipart requests ignore the attachment encoding when preparing outgoing HTTP data. " * 2
+    )
+    for header in ("## Requirements", "## Interface", "## requirements"):
+        assert query_mining._issue_problem_only(problem + "\n" + header + "\nsecret") == (
+            problem.strip(),
+            True,
+        )
+    assert query_mining._issue_problem_only("Short\n## Requirements\nsecret") == (
+        "Short\n## Requirements\nsecret",
+        False,
+    )
+    assert query_mining._issue_problem_only(problem) == (problem, False)
+
+
+def test_extract_forbidden_symbols_keeps_code_identifiers_and_exempts_domain_terms():
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "trace",
+        "problem",
+        "base",
+        (
+            TraceEvent(
+                1,
+                "assistant",
+                "",
+                tool_calls=(
+                    ToolCall(
+                        "s",
+                        "bash",
+                        "rg 'PrioritizedISBN|_get_next_task_from_state|HTTP|QObject|Solr' .",
+                    ),
+                ),
+            ),
+            TraceEvent(2, "tool", "", tool_call_id="s", tool_output="pkg/play_iterator.py"),
+        ),
+        {},
+    )
+    task = SupervisedTask(
+        (
+            CodeLocation(
+                "pkg/play_iterator.py", ("prepare_multipart", "Encoder.encode"), ("PlayIterator",)
+            ),
+            CodeLocation("pkg/utils.py", ("HTTP", "encode"), ("QObject",)),
+        ),
+        (),
+        (),
+        (1,),
+        (2,),
+    )
+    symbols = query_mining._extract_forbidden_symbols(
+        case,
+        SearchTaskSegment((1, 2), "ignored"),
+        task,
+        problem_text="HTTP QObject Solr and prepare_multipart with Encoder encode",
+        prior_text="",
+    )
+    assert {
+        "prepare_multipart",
+        "_get_next_task_from_state",
+        "PrioritizedISBN",
+        "PlayIterator",
+        "play_iterator",
+        "Encoder.encode",
+    } <= symbols
+    assert not {"HTTP", "QObject", "Solr", "utils", "encode", "Encoder"} & symbols
+
+
+def _ordinary_word_gold_symbols():
+    """Cover gold names whose ordinary meanings must remain usable in queries."""
+    case = TraceCase("org/repo", "python", "issue", "trace", "Issue", "base", (), {})
+    locations = (
+        CodeLocation(
+            "pkg/urls.py",
+            ("MerakiModule.request", "lower.parse", "match"),
+            ("Application", "Submit", "List", "String"),
+        ),
+        CodeLocation(
+            "pkg/parse.py",
+            ("prepare_multipart", "HostState.__str__", "_private_attr"),
+            ("PlayIterator", "PrioritizedISBN"),
+        ),
+        *(
+            CodeLocation(f"pkg/{stem}.py", ())
+            for stem in ("linear", "match", "configtypes", "eventfilter", "modeman", "textbase")
+        ),
+    )
+    task = SupervisedTask(locations, (), (), (), ())
+    return query_mining._extract_forbidden_symbols(
+        case,
+        SearchTaskSegment((), "Find behavior"),
+        task,
+        problem_text="HTTP requests involve parsing and matching for submitted applications.",
+        prior_text="No symbols have been observed yet.",
+    )
+
+
+def test_plain_gold_words_do_not_trigger_query_or_focus_leakage():
+    symbols = _ordinary_word_gold_symbols()
+    assert not symbols & {
+        "request",
+        "parse",
+        "match",
+        "urls",
+        "linear",
+        "Application",
+        "Submit",
+        "List",
+        "String",
+        "configtypes",
+        "eventfilter",
+        "modeman",
+        "textbase",
+    }
+    query = query_mining.GeneratedQuery(
+        "How does the application submit an HTTP request and parse a list of string values?",
+        "Investigate existing request processing.",
+        (),
+        ("request processing",),
+    )
+    assert query_mining._exploratory_query_error(query, forbidden_symbols=symbols) is None
+    focus = "Understand how the application submits requests and parses a string into a list."
+    generator = _Generator()
+    assert query_mining._sanitize_goal_focus(
+        focus, generator=generator, forbidden_symbols=symbols
+    ) == (focus, False, 0)
+    assert generator.prompts == []
+
+
+@pytest.mark.parametrize(
+    "symbol",
+    [
+        "MerakiModule.request",
+        "lower.parse",
+        "HostState.__str__",
+        "prepare_multipart",
+        "_private_attr",
+        "PlayIterator",
+        "PrioritizedISBN",
+    ],
+)
+def test_structured_gold_identifiers_still_trigger_leakage(symbol):
+    symbols = _ordinary_word_gold_symbols()
+    assert symbol in symbols
+    assert query_mining._find_leaked_terms("Investigate " + symbol + " behavior.", symbols) == (
+        symbol,
+    )
+
+
+@pytest.mark.parametrize("path", ["parse.py", "urls.py", "configtypes.py", "pkg/configtypes.py"])
+def test_plain_module_stems_remain_allowed_but_file_paths_are_rejected(path):
+    symbols = _ordinary_word_gold_symbols()
+    generated = query_mining.GeneratedQuery(
+        "How are values handled by " + path + "?",
+        "Inspect existing behavior.",
+        (),
+        ("value handling",),
+    )
+    assert (
+        query_mining._exploratory_query_error(generated, forbidden_symbols=symbols)
+        == "query_leaks_result"
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("Where should a new debug helper be added for Qt objects?", "design_or_fix_query"),
+        (
+            "How can legacy states be replaced while preserving backward "
+            "compatibility through warnings?",
+            "design_or_fix_query",
+        ),
+        ("How does prepare_multipart encode outgoing HTTP file attachments?", "query_leaks_symbol"),
+        ("Where are requests assembled, and how are files encoded?", "compound_or_verbose_query"),
+        ("How does startup work? Where are settings resolved?", "compound_or_verbose_query"),
+        ("How are multipart file attachments encoded when preparing outgoing HTTP requests?", None),
+        (
+            "How are play iterator run and failure states checked across "
+            "executor and strategy plugins?",
+            None,
+        ),
+    ],
+)
+def test_exploratory_query_error_rejects_design_voice_symbol_leak_and_compound_queries(
+    query, expected
+):
+    generated = query_mining.GeneratedQuery(
+        query, "Investigate existing behavior", (), ("behavior",)
+    )
+    assert (
+        query_mining._exploratory_query_error(
+            generated, forbidden_symbols=frozenset({"prepare_multipart"})
+        )
+        == expected
+    )
+
+
+def test_leak_detection_matches_whole_symbols_and_masks_paths():
+    text = (
+        "Read pkg/urls.py and PREPARE_MULTIPART; multipart is a domain concept, "
+        "not prepare_multipart_extra."
+    )
+    leaked = query_mining._find_leaked_terms(text, frozenset({"prepare_multipart"}))
+    assert set(leaked) == {"pkg/urls.py", "PREPARE_MULTIPART"}
+    masked = query_mining._mask_leaked_terms(text, leaked)
+    assert "urls.py" not in masked and "PREPARE_MULTIPART" not in masked
+    assert "prepare_multipart_extra" in masked
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "config/request.json",
+        ".github/workflows/check.yaml",
+        "src/main/resources",
+        "request.json",
+        "./modules/attachments",
+    ],
+)
+def test_focus_and_query_gates_detect_configuration_and_directory_paths(path):
+    focus = "Understand request parameter loading from " + path
+    generator = _Generator(focus)
+    sanitized, changed, calls = query_mining._sanitize_goal_focus(
+        focus, generator=generator, forbidden_symbols=frozenset()
+    )
+    assert changed and calls == 1 and path not in sanitized
+    generated = query_mining.GeneratedQuery(
+        "How are request parameters read from " + path + "?",
+        "Existing behavior",
+        (),
+        ("parameter loading",),
+    )
+    assert query_mining._exploratory_query_error(generated) == "query_leaks_result"
+    assert not query_mining._find_leaked_terms(
+        "Understand input/output and client/server interactions.", frozenset()
+    )
+
+
+def test_forbidden_symbols_use_native_argument_fallback_and_call_id():
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "trace",
+        "Issue",
+        "base",
+        (
+            TraceEvent(1, "assistant", "rg secret_marker .", "bash", tool_call_id="a"),
+            TraceEvent(2, "tool", "", tool_call_id="a", tool_output="pkg/a.py"),
+        ),
+        {},
+    )
+    task = SupervisedTask((CodeLocation("pkg/a.py", ()),), (), (), (1,), (2,))
+    assert "secret_marker" in query_mining._extract_forbidden_symbols(
+        case, SearchTaskSegment((1, 2), "Mechanism", 1), task, problem_text="Issue", prior_text=""
+    )
+
+
+def test_stage2_prompt_physically_excludes_spec_and_search_observations():
+    prompt = query_mining._stage2_query_prompt(
+        problem_statement=(
+            "Observed request behavior.\n## Requirements\nSPEC_SECRET\n"
+            "## Interface\nPRIVATE_INTERFACE"
+        ),
+        version="fixture",
+        task_index=1,
+        cutoff=7,
+        prior="PRIOR_ALLOWED",
+        overview="",
+        before="Check the existing request mechanism",
+        goal_focus="Understand how attachments are encoded.",
+    )
+    assert "Observed request behavior." in prompt and "PRIOR_ALLOWED" in prompt
+    assert "Understand how attachments are encoded." in prompt
+    assert not any(
+        word in prompt
+        for word in (
+            "Requirements",
+            "Interface",
+            "SPEC_SECRET",
+            "PRIVATE_INTERFACE",
+            "CURRENT SEARCH AND LATER OBSERVATIONS",
+            "BETWEEN SEARCHES",
+            "FOLLOWUP",
+        )
+    )
+    assert "26" in prompt and "backward compatibility" in prompt
+    assert prompt.count("Bad:") == prompt.count("Good:") == 3
+
+
+def test_sanitize_goal_focus_rewrites_once_then_masks_remaining_leaks():
+    forbidden = frozenset({"prepare_multipart"})
+    generator = _Generator("Understand attachment encoding.")
+    assert query_mining._sanitize_goal_focus(
+        "Understand HTTP requests.", generator=generator, forbidden_symbols=forbidden
+    ) == ("Understand HTTP requests.", False, 0)
+    assert not generator.prompts
+    assert query_mining._sanitize_goal_focus(
+        "Locate prepare_multipart", generator=generator, forbidden_symbols=forbidden
+    ) == ("Understand attachment encoding.", True, 1)
+    for raw in (None, "Read urls.py and prepare_multipart"):
+        generator = _Generator(raw)
+        focus, sanitized, count = query_mining._sanitize_goal_focus(
+            "Read urls.py and prepare_multipart", generator=generator, forbidden_symbols=forbidden
+        )
+        assert sanitized and count == len(generator.prompts) == 1
+        assert "urls.py" not in focus and "prepare_multipart" not in focus
+        assert "the relevant component" in focus
+
+
+def test_stage1_parser_preserves_valid_summaries_when_query_fields_are_invalid():
+    result, error = query_mining._parse_stage1_payload(
+        {
+            "task_index": 2,
+            "actions": [{"text": "Observed behavior", "event_ids": [5]}],
+            "findings": [],
+            "exploratory": "not a boolean",
+        },
+        task_index=2,
+        allowed_event_ids={5},
+        context_only=False,
+    )
+    assert error and result.context[0].text == "Observed behavior"
+    result, error = query_mining._parse_stage1_payload(
+        {"task_index": 2, "actions": [], "findings": []},
+        task_index=2,
+        allowed_event_ids={5},
+        context_only=True,
+    )
+    assert error is None and result.context == ()
+
+
 class _Generator:
     model = "test-model"
 
@@ -44,6 +380,212 @@ def _valid_response(query: str) -> str:
             "semantic_constraints": ["changes reusable connection selection"],
         }
     )
+
+
+def _context_response(index=0, **fields):
+    return json.dumps(
+        {
+            "task_index": index,
+            "exploratory": True,
+            "goal_focus": "Understand attachment encoding during request preparation.",
+            "non_exploratory_reason": "",
+            "actions": [],
+            "findings": [],
+            "open_questions": [],
+            **fields,
+        }
+    )
+
+
+def _blind_response(
+    index=0,
+    query="How are file attachments encoded when preparing outgoing HTTP requests?",
+    **fields,
+):
+    return json.dumps(
+        {
+            "task_index": index,
+            "status": "valid",
+            "query": query,
+            "reason": "The issue describes inconsistent attachment encoding.",
+            "anchor_terms": ["HTTP", "attachment encoding"],
+            "semantic_constraints": ["encoding responsibilities across request preparation"],
+            "query_basis_event_ids": [],
+            **fields,
+        }
+    )
+
+
+def _two_stage_case(tmp_path, *, two_tasks=False):
+    path = tmp_path / "pkg/loader.py"
+    path.parent.mkdir()
+    source = "def secret_helper(): # SEARCH_OUTPUT_SECRET\n    return 1\n"
+    path.write_text(source)
+    problem = (
+        "Outgoing HTTP request attachments are encoded inconsistently. "
+        "Users cannot predict payload encoding across requests."
+    )
+    issue = (
+        problem + "\n## Requirements\nEdit secret_helper in pkg/loader.py."
+        "\n## Interface\nSPEC_INTERFACE_SECRET"
+    )
+    events = [TraceEvent(0, "user", issue)]
+    for start in (1, 6) if two_tasks else (1,):
+        events.extend(
+            (
+                TraceEvent(
+                    start,
+                    "assistant",
+                    "Check existing attachment preparation.",
+                    tool_calls=(
+                        ToolCall(f"s{start}", "bash", "rg -n secret_helper pkg/loader.py"),
+                    ),
+                ),
+                TraceEvent(
+                    start + 1,
+                    "tool",
+                    "",
+                    tool_output="pkg/loader.py:1:def secret_helper(): # SEARCH_OUTPUT_SECRET",
+                    tool_call_id=f"s{start}",
+                ),
+                TraceEvent(
+                    start + 2,
+                    "assistant",
+                    "",
+                    tool_calls=(ToolCall(f"r{start}", "bash", "cat pkg/loader.py"),),
+                ),
+                TraceEvent(start + 3, "tool", "", tool_output=source, tool_call_id=f"r{start}"),
+                TraceEvent(start + 4, "assistant", "Use secret_helper in pkg/loader.py."),
+            )
+        )
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "trace",
+        issue,
+        "base",
+        tuple(events),
+        {"workspace_root": "/app"},
+    )
+    segments = json.dumps(
+        {
+            "tasks": [
+                {"event_ids": [start, start + 1], "summary": "SUMMARY_SECRET"}
+                for start in ((1, 6) if two_tasks else (1,))
+            ]
+        }
+    )
+    return case, FunctionGrounder(tmp_path, language="python"), segments
+
+
+def test_sequential_two_stage_isolates_requirements_and_search_results_from_stage2(tmp_path):
+    case, grounder, segments = _two_stage_case(tmp_path)
+    generator = _Generator(
+        segments, _context_response(), _blind_response(query_basis_event_ids=[1])
+    )
+    batch = _mine_python(
+        case, generator, grounder, query_mode="sequential", context_prompt_version="context-fixture"
+    )
+    assert len(batch.queries) == 1
+    context, blind = generator.prompts[1:]
+    assert "## Requirements" in context and "SEARCH_OUTPUT_SECRET" in context
+    assert "SUMMARY_SECRET" not in context
+    assert not any(
+        secret in blind
+        for secret in (
+            "## Requirements",
+            "## Interface",
+            "secret_helper",
+            "SPEC_INTERFACE_SECRET",
+            "pkg/loader.py",
+            "rg -n",
+            "SEARCH_OUTPUT_SECRET",
+            "SUMMARY_SECRET",
+        )
+    )
+    row = batch.queries[0]
+    assert row.issue_statement == case.issue_statement
+    assert row.provenance["context_prompt_version"] == "context-fixture"
+    assert row.provenance["issue_stripped_spec"] is True
+    assert row.provenance["goal_focus_sanitized"] is False
+    assert row.provenance["query_rewritten"] is False
+    assert row.provenance["query_basis_event_ids"] == [1]
+    assert batch.stage1_calls == batch.stage2_calls == 1
+    assert batch.sequential_calls == 2
+
+
+def test_sequential_stage1_non_exploratory_skips_stage2_but_keeps_history(tmp_path):
+    case, grounder, segments = _two_stage_case(tmp_path, two_tasks=True)
+    generator = _Generator(
+        segments,
+        _context_response(
+            exploratory=False,
+            goal_focus="",
+            non_exploratory_reason="Single exact symbol lookup",
+            findings=[{"text": "EARLIER_OBSERVATION", "event_ids": [2]}],
+        ),
+        _context_response(1),
+        _blind_response(1, query_basis_event_ids=[2]),
+    )
+    batch = _mine_python(case, generator, grounder, query_mode="sequential")
+    assert [row.query_id for row in batch.queries] == ["trace:task:1"]
+    assert (
+        "EARLIER_OBSERVATION" in generator.prompts[2]
+        and "EARLIER_OBSERVATION" in generator.prompts[3]
+    )
+    assert batch.stage1_calls == 2 and batch.stage2_calls == 1
+    assert batch.skip_reasons == ("non_semantic_query",)
+
+
+def test_goal_focus_gate_records_rewrite_audit_before_blind_stage(tmp_path):
+    case, grounder, segments = _two_stage_case(tmp_path)
+    bad_focus = "Read pkg/loader.py and secret_helper"
+    generator = _Generator(
+        segments, _context_response(goal_focus=bad_focus), bad_focus, _blind_response()
+    )
+    batch = _mine_python(case, generator, grounder, query_mode="sequential")
+    assert len(batch.queries) == 1 and batch.goal_focus_rewrite_calls == 1
+    provenance = batch.queries[0].provenance
+    assert provenance["goal_focus_sanitized"] is True
+    assert provenance["goal_focus_rewrite"]["output"] == bad_focus
+    assert (
+        "secret_helper" not in generator.prompts[-1]
+        and "pkg/loader.py" not in generator.prompts[-1]
+    )
+    assert "SPEC_INTERFACE_SECRET" not in generator.prompts[2]
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize(
+    "violation", ["design_or_fix_query", "query_leaks_symbol", "invalid_query_basis"]
+)
+def test_sequential_stage2_rewrites_once_on_violation_and_drops_persistent_violation(
+    tmp_path, persistent, violation
+):
+    case, grounder, segments = _two_stage_case(tmp_path)
+    bad = {
+        "design_or_fix_query": _blind_response(query="Where should a new debug helper be added?"),
+        "query_leaks_symbol": _blind_response(
+            query="How does secret_helper prepare outgoing attachment encoding?"
+        ),
+        "invalid_query_basis": _blind_response(query_basis_event_ids=[2]),
+    }[violation]
+    generator = _Generator(
+        segments, _context_response(), bad, bad if persistent else _blind_response()
+    )
+    batch = _mine_python(case, generator, grounder, query_mode="sequential")
+    assert batch.query_rewrite_calls == 1 and batch.sequential_calls == 3
+    assert batch.stage1_calls == batch.stage2_calls == 1
+    assert len(generator.prompts) == 4
+    assert "Violation: " + violation in generator.prompts[-1]
+    assert "SEARCH_OUTPUT_SECRET" not in generator.prompts[-1]
+    if persistent:
+        assert not batch.queries and batch.skip_reasons == (violation,)
+        assert batch.task_diagnostics[0]["skip_reason"] == violation
+    else:
+        assert batch.queries[0].provenance["query_rewritten"] is True
+        assert batch.queries[0].provenance["query_rewrite_reason"] == violation
 
 
 def _case(*, two_searches: bool = False) -> TraceCase:
@@ -983,15 +1525,10 @@ def test_sequential_mining_carries_only_evidence_available_at_each_search(tmp_pa
                 ],
             }
         ),
-        json.dumps(
-            {
-                **query,
-                "task_index": 1,
-                "query_basis_event_ids": [8],
-                "actions": [],
-                "findings": [{"text": "LOADER_FINDING", "event_ids": [8]}],
-            }
-        ),
+        _context_response(1, findings=[{"text": "LOADER_FINDING", "event_ids": [8]}]),
+        _blind_response(1, query=query["query"], query_basis_event_ids=[8]),
+        _blind_response(1, query=query["query"], query_basis_event_ids=[8]),
+        _context_response(2),
         json.dumps(
             {
                 **query,
@@ -1006,7 +1543,8 @@ def test_sequential_mining_carries_only_evidence_available_at_each_search(tmp_pa
     batch = _mine_python(case, generator, grounder, query_mode="sequential")
 
     assert batch.skip_reasons == ("no_task_gold", "invalid_query_basis")
-    assert batch.sequential_calls == 3
+    assert batch.sequential_calls == 6
+    assert batch.stage1_calls == 3 and batch.stage2_calls == 2 and batch.query_rewrite_calls == 1
     assert batch.sequential_attempts[0]["before_search_event_ids"] == [0, 1, 2, 3]
     assert batch.sequential_attempts[1]["prior_context_event_ids"] == [5, 6]
     assert batch.sequential_attempts[1]["skip_reason"] == "invalid_query_basis"
@@ -1020,10 +1558,11 @@ def test_sequential_mining_carries_only_evidence_available_at_each_search(tmp_pa
     assert record.provenance["query_basis_event_ids"] == [8]
     assert "ENUMERATED_MODULES" in generator.prompts[3]
     assert "LOADER_FINDING" not in generator.prompts[3]
-    assert "EARLY_FINDING" in generator.prompts[4]
-    assert "LOADER_FINDING" in generator.prompts[4]
-    assert "INVALID_EVIDENCE" not in generator.prompts[4]
-    assert "PATCH_SENTINEL" not in generator.prompts[4]
+    assert "EARLY_FINDING" in generator.prompts[7]
+    assert "LOADER_FINDING" in generator.prompts[7]
+    assert "INVALID_EVIDENCE" not in generator.prompts[7]
+    assert "PATCH_SENTINEL" not in generator.prompts[7]
+    assert "SEARCH_RESULT_SENTINEL" not in generator.prompts[7]
 
 
 def test_sequential_mining_continues_after_a_failed_summary(tmp_path: Path) -> None:
@@ -1053,6 +1592,7 @@ def test_sequential_mining_continues_after_a_failed_summary(tmp_path: Path) -> N
             }
         ),
         "broken JSON",
+        _context_response(2),
         json.dumps(final),
     )
     batch = _mine_python(
@@ -1073,13 +1613,14 @@ def test_sequential_mining_ends_at_last_slice_with_symbols(tmp_path: Path) -> No
         _python_segments(search_only=True),
         _fallback_rows([loader], []),
         json.dumps({"task_index": 0, "status": "context_only", "actions": [], "findings": []}),
+        _context_response(1),
         json.dumps(
             {**query, "task_index": 1, "query_basis_event_ids": [], "actions": [], "findings": []}
         ),
     )
     batch = _mine_python(case, generator, grounder, query_mode="sequential")
     assert [row.query_id for row in batch.queries] == ["run:task:1"]
-    assert batch.sequential_calls == 2
+    assert batch.sequential_calls == 3
     assert batch.skip_reasons == ("no_task_gold", "no_symbol_gold")
 
     no_symbols = _Generator(_python_segments(search_only=True), _fallback_rows([], []))
@@ -1150,6 +1691,7 @@ def test_compound_search_extracts_only_its_paired_output(
         raw_results,
         *(
             [
+                _context_response(),
                 json.dumps(
                     {
                         **query,
@@ -1158,7 +1700,7 @@ def test_compound_search_extracts_only_its_paired_output(
                         "actions": [],
                         "findings": [],
                     }
-                )
+                ),
             ]
             if extracted
             else []

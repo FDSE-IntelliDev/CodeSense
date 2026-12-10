@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
@@ -28,12 +29,18 @@ TASKFLOW_INPUT = "outputs/taskflow_python/trace-cases.jsonl"
 TASKFLOW_MAX_ISSUES = 12
 TASKFLOW_OUTPUT = "outputs/taskflow_python/codesense-task-query.jsonl"
 
-# LlmConfig reads the API key from CODESENSE_API_KEY.
+# Prefers CODESENSE_MINING_API_KEY, falling back to CODESENSE_API_KEY / config.yml.
+API_KEY_ENV = "CODESENSE_MINING_API_KEY"
+# BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 MODEL = "qwen3.7-plus"
 TIMEOUT = 300.0
+MAX_RETRIES = 3
+RETRY_BACKOFF = 1.0
 SEGMENT_PROMPT_VERSION = "trace-segment-v3"
-SEQUENTIAL_QUERY_PROMPT_VERSION = "trace-task-query-sequential-v2"
+CONTEXT_PROMPT_VERSION = "trace-task-context-v1"
+SEQUENTIAL_QUERY_PROMPT_VERSION = "trace-task-query-sequential-v3"
+MIN_ISSUE_PROBLEM_CHARS = 80
 MAX_SEGMENT_PROMPT_CHARS = 200000
 MAX_PRIOR_CONTEXT_CHARS = 12000
 EVIDENCE_PROMPT_VERSION = "trace-operations-v1"
@@ -96,11 +103,10 @@ def main() -> int:
 
     generator = None
     if not DRY_RUN:
-        from codesense.llm import LlmConfig
         from evaluation.query_mining import OpenAIQueryGenerator
 
         generator = OpenAIQueryGenerator(
-            LlmConfig.load(base_url=BASE_URL, model=MODEL, timeout=TIMEOUT)
+            _load_llm_config(), max_retries=MAX_RETRIES, retry_backoff=RETRY_BACKOFF
         )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,6 +116,8 @@ def main() -> int:
         output_path,
         limit=limit,
         prompt_version=SEQUENTIAL_QUERY_PROMPT_VERSION,
+        context_prompt_version=CONTEXT_PROMPT_VERSION,
+        issue_min_chars=MIN_ISSUE_PROBLEM_CHARS,
         segmentation_prompt_version=SEGMENT_PROMPT_VERSION,
         max_segmentation_prompt_chars=MAX_SEGMENT_PROMPT_CHARS,
         mode="task",
@@ -123,6 +131,19 @@ def main() -> int:
     )
     print(json.dumps(summary, ensure_ascii=False))
     return 0
+
+
+def _load_llm_config() -> object:
+    """Load mining LLM config, preferring the mining-specific API key env var."""
+    from codesense.llm import LlmConfig
+
+    api_key = os.environ.get(API_KEY_ENV, "").strip() or None
+    return LlmConfig.load(
+        api_key=api_key,
+        base_url=BASE_URL,
+        model=MODEL,
+        timeout=TIMEOUT,
+    )
 
 
 def _local_path(path: str) -> Path:
@@ -215,6 +236,8 @@ def _run_cases(
     evidence_prompt_version: str = EVIDENCE_PROMPT_VERSION,
     max_task_context_chars: int = MAX_TASK_CONTEXT_CHARS,
     followup_assistant_messages: int = FOLLOWUP_ASSISTANT_MESSAGES,
+    context_prompt_version: str = CONTEXT_PROMPT_VERSION,
+    issue_min_chars: int = MIN_ISSUE_PROBLEM_CHARS,
 ) -> dict[str, object]:
     processed = written = search_episodes = eligible_episodes = 0
     repo_states: dict[tuple[str, str, str], tuple[Path | None, FunctionGrounder | None]] = {}
@@ -267,6 +290,8 @@ def _run_cases(
                         evidence_prompt_version=evidence_prompt_version,
                         max_task_context_chars=max_task_context_chars,
                         followup_assistant_messages=followup_assistant_messages,
+                        context_prompt_version=context_prompt_version,
+                        issue_min_chars=issue_min_chars,
                     )
                 else:
                     batch = mine_queries(
@@ -310,6 +335,12 @@ def _run_cases(
                             ),
                             "answer_fallback": int(bool(batch.fallback_attempts)),
                             "query_and_context": batch.sequential_calls,
+                            # The following four counters break down the aggregate
+                            # above; do not add them again to the total request count.
+                            "stage1_context": batch.stage1_calls,
+                            "stage2_query": batch.stage2_calls,
+                            "goal_focus_rewrite": batch.goal_focus_rewrite_calls,
+                            "query_rewrite": batch.query_rewrite_calls,
                         }
                         model_calls.update(calls)
                         outcome["model_calls"] = calls

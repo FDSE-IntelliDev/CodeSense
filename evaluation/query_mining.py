@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
+import requests
+
 from evaluation.function_grounding import FunctionGrounder
-from evaluation.models import CodeLocation, PreparedQuery, SearchTaskSegment, TraceCase, TraceEvent
+from evaluation.models import (
+    CodeLocation,
+    PreparedQuery,
+    SearchTaskSegment,
+    TraceCase,
+    TraceEvent,
+)
 from evaluation.task_context import (
     DEFAULT_PRIOR_CONTEXT_CHARS,
     ContextEntry,
@@ -30,6 +39,7 @@ from evaluation.trace_search import (
     CandidateLocation,
     EpisodeDiscovery,
     SupervisedEpisode,
+    _event_calls,
     _following_tool_results,
     early_trace_prefix,
     extract_trace_answer,
@@ -72,6 +82,177 @@ _PURE_DIRECT_LOOKUP = re.compile(
     r"calls?\s+to|(?:class|method)\s+named)\b[^,.]*[.]?\s*",
     re.IGNORECASE,
 )
+_SPEC_SECTION_HEADER = re.compile(r"(?im)^##\s+(?:Requirements|Interface)\b")
+_GENERIC_FILE_STEMS = frozenset(
+    {
+        "init",
+        "__init__",
+        "utils",
+        "helpers",
+        "base",
+        "main",
+        "models",
+        "common",
+        "config",
+        "core",
+        "types",
+        "bar",
+        "app",
+        "client",
+        "server",
+    }
+)
+_DOMAIN_TERM_WHITELIST = frozenset(
+    {
+        "http",
+        "https",
+        "json",
+        "url",
+        "uri",
+        "qt",
+        "qobject",
+        "qtwebengine",
+        "elf",
+        "solr",
+        "html",
+        "xml",
+        "utf",
+        "ascii",
+        "sql",
+        "yaml",
+        "marc",
+        "isbn",
+        "api",
+        "cli",
+        "mime",
+        "base64",
+        "oauth",
+        "tls",
+        "ssl",
+        "regex",
+        "async",
+        "sync",
+    }
+)
+_LEAK_PATH = re.compile(
+    r"[\w./-]+\.(?:py|java|js|ts|tsx|jsx|go|rb|rs|cpp|h|c|json|ya?ml|toml|ini|cfg|xml|md|txt)\b|"
+    r"(?<!\w)(?:\.{0,2}/|(?:src|pkg|lib|scripts|tests|config|resources)/)[\w.-]+(?:/[\w.-]+)*|"
+    r"(?:[\w.-]+/){2,}[\w.-]+",
+    re.I,
+)
+_LEAK_TOKEN = re.compile(
+    r"(?P<path>"
+    + _LEAK_PATH.pattern
+    + "|"
+    + _SHELL_OR_PATH.pattern
+    + "|"
+    + _EXPLORATORY_PATH.pattern
+    + r")|"
+    r"(?P<symbol>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)",
+    re.I,
+)
+_DESIGN_OR_FIX = re.compile(
+    r"\bwhere\s+should\b[^?]*\b(?:add\w*|plac\w*|put|introduc\w*)\b|"
+    r"\bhow\s+(?:can|should|to)\b[^?]*\b(?:replac\w*|refactor\w*|extend\w*|"
+    r"overrid\w*|migrat\w*)\b|\bpreserv\w*\s+backward\s+compatibility\s+through\b|"
+    r"\bto\s+(?:allow|support|enable)\s+(?:adding|passing|replacing)\b",
+    re.I,
+)
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _issue_problem_only(issue_statement: str, *, min_chars: int = 80) -> tuple[str, bool]:
+    """Strip specification sections, preserving the historical short-prefix fallback."""
+    header = _SPEC_SECTION_HEADER.search(issue_statement)
+    if (
+        header is not None
+        and len(problem := issue_statement[: header.start()].strip()) >= min_chars
+    ):
+        return problem, True
+    return issue_statement, False
+
+
+def _internal_identifier(value: str) -> bool:
+    """Distinguish internal naming conventions from ordinary domain vocabulary."""
+    return "." in value or "_" in value or bool(re.search(r"[a-z0-9][A-Z]|[A-Z]{2}[a-z]", value))
+
+
+def _extract_forbidden_symbols(
+    case: TraceCase,
+    segment: SearchTaskSegment,
+    supervised: SupervisedTask,
+    *,
+    problem_text: str,
+    prior_text: str,
+    event_lookup: Mapping[int, TraceEvent] | None = None,
+) -> frozenset[str]:
+    """Collect code-shaped identifiers; callers can reuse the trace's event index.
+
+    problem_text/prior_text remain accepted for caller compatibility. Absence
+    from prose, including inflected words, cannot establish an internal symbol.
+    """
+    candidates = set()
+    for location in supervised.answer:
+        for name in (*location.functions, *location.classes):
+            candidates.update((name, name.rsplit(".", 1)[-1]))
+        stem = location.file.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        if stem.casefold() not in _GENERIC_FILE_STEMS:
+            candidates.add(stem)
+    events = event_lookup if event_lookup is not None else {e.index: e for e in case.events}
+    # Restrict extraction to calls whose own search output belongs to this segment.
+    selected = set(segment.event_ids)
+    owned = {events[i].tool_call_id for i in selected if events[i].role.lower() == "tool"}
+    for index in segment.event_ids:
+        event = events[index]
+        if event.role.lower() != "assistant":
+            continue
+        calls = _event_calls(event)
+        for call in calls:
+            if call.id not in owned and not (len(calls) == 1 and None in owned):
+                continue
+            candidates.update(
+                word
+                for word in re.findall(r"[A-Za-z_]\w*", call.arguments or "")
+                if _internal_identifier(word)
+            )
+    return frozenset(
+        name
+        for name in candidates
+        if len(name) >= 4
+        and name.casefold() not in _DOMAIN_TERM_WHITELIST
+        and _internal_identifier(name)
+    )
+
+
+def _leak_spans(text: str, forbidden_symbols: frozenset[str]):
+    """Scan paths and identifier boundaries once; avoid a regex per gold symbol."""
+    forbidden = {term.casefold() for term in forbidden_symbols}
+    for match in _LEAK_TOKEN.finditer(text):
+        value = match[0]
+        if match.lastgroup == "path":
+            stripped = value.lstrip()
+            yield match.start() + len(value) - len(stripped), match.end(), stripped
+        elif value.casefold() in forbidden:
+            yield match.start(), match.end(), value
+        else:
+            for part in re.finditer(r"[A-Za-z_]\w*", value):
+                if part[0].casefold() in forbidden:
+                    yield match.start() + part.start(), match.start() + part.end(), part[0]
+
+
+def _find_leaked_terms(text: str, forbidden_symbols: frozenset[str]) -> tuple[str, ...]:
+    """Return unique visible leaking spellings in textual order."""
+    return tuple(dict.fromkeys(value for _, _, value in _leak_spans(text, forbidden_symbols)))
+
+
+def _mask_leaked_terms(text: str, leaked_terms: Sequence[str]) -> str:
+    """Replace leaked spans in one pass while retaining unaffected text verbatim."""
+    parts, cursor = [], 0
+    for start, end, _ in _leak_spans(text, frozenset(leaked_terms)):
+        parts.extend((text[cursor:start], "the relevant component"))
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 class QueryGenerator(Protocol):
@@ -105,6 +286,10 @@ class MiningBatch:
     evidence_stats: Mapping[str, int] | None = None
     task_diagnostics: tuple[dict[str, object], ...] = ()
     episode_diagnostics: tuple[dict[str, object], ...] = ()
+    stage1_calls: int = 0
+    stage2_calls: int = 0
+    goal_focus_rewrite_calls: int = 0
+    query_rewrite_calls: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -504,6 +689,8 @@ def mine_task_queries(
     evidence_prompt_version: str = "trace-operations-v1",
     max_task_context_chars: int = 12000,
     followup_assistant_messages: int = 2,
+    context_prompt_version: str = "trace-task-context-v1",
+    issue_min_chars: int = 80,
 ) -> MiningBatch:
     """Segment, ground, and generate queries. Sequential callers supply a pinned grounder."""
     if query_mode not in {"retrospective", "sequential"}:
@@ -715,8 +902,10 @@ def mine_task_queries(
             case,
             generator,
             segmentation.segments,
-            {index for index, _, _ in eligible_tasks},
+            {index: task for index, _, task in eligible_tasks},
             version=query_prompt_version,
+            context_version=context_prompt_version,
+            issue_min_chars=issue_min_chars,
             max_prior_context_chars=max_prior_context_chars,
             max_task_context_chars=max_task_context_chars,
             followup_assistant_messages=followup_assistant_messages,
@@ -728,7 +917,25 @@ def mine_task_queries(
                 diagnostic.update(final_status="skipped", skip_reason=attempt["skip_reason"])
         stats.update(
             segmentation_calls=1,
-            sequential_calls=len(attempts),
+            sequential_calls=sum(
+                a[key]
+                for a in attempts
+                for key in (
+                    "stage1_calls",
+                    "stage2_calls",
+                    "goal_focus_rewrite_calls",
+                    "query_rewrite_calls",
+                )
+            ),
+            **{
+                key: sum(a[key] for a in attempts)
+                for key in (
+                    "stage1_calls",
+                    "stage2_calls",
+                    "goal_focus_rewrite_calls",
+                    "query_rewrite_calls",
+                )
+            },
             dropped_prior_context=dropped,
             sequential_attempts=tuple(attempts),
         )
@@ -834,9 +1041,11 @@ def _generate_sequential(
     case: TraceCase,
     generator: QueryGenerator,
     segments: Sequence[SearchTaskSegment],
-    eligible: set[int],
+    eligible_tasks: Mapping[int, SupervisedTask],
     *,
     version: str,
+    context_version: str = "trace-task-context-v1",
+    issue_min_chars: int = 80,
     max_prior_context_chars: int,
     max_task_context_chars: int = 12000,
     followup_assistant_messages: int = 2,
@@ -846,19 +1055,32 @@ def _generate_sequential(
     list[dict[str, object]],
     int,
 ]:
-    """Keep context from each validated response, even when its query is unusable."""
+    """Keep informed observations in Stage 1; expose only pre-search context to Stage 2."""
     trace = TraceContext(case)
+    event_lookup = {event.index: event for event in case.events}
     history: list[ContextEntry] = []
-    rows: dict[int, tuple[GeneratedQuery, dict[str, object]]] = {}
+    rows = {}
     errors: list[str] = []
-    attempts: list[dict[str, object]] = []
+    attempts = []
     dropped = 0
     initial_prefix, _ = early_trace_prefix(case)
-    # A trailing unsupervised task cannot supply context to any output query.
-    calls = max(eligible) + 1
-    for task_index, segment in enumerate(segments[:calls]):
+    problem, stripped = _issue_problem_only(case.issue_statement, min_chars=issue_min_chars)
+    # The helper retains its short-prefix fallback for callers, but the blind
+    # stage must never receive a remaining specification section.
+    problem, boundary_stripped = _issue_problem_only(problem, min_chars=0)
+    stripped |= boundary_stripped
+    repairable = {
+        "design_or_fix_query",
+        "query_leaks_symbol",
+        "compound_or_verbose_query",
+        "query_leaks_result",
+        "direct_lookup_query",
+        "missing_semantic_constraint",
+        "invalid_query_basis",
+    }
+    for task_index, segment in enumerate(segments[: max(eligible_tasks) + 1]):
         cutoff = segment.first_search_event_index
-        assert cutoff is not None  # Only parsed, episode-bound segments reach this stage.
+        assert cutoff is not None
         prior, prior_text, omitted = select_context(history, cutoff, max_prior_context_chars)
         dropped += omitted
         rendered = trace.render(
@@ -870,8 +1092,10 @@ def _generate_sequential(
         )
         prior_ids = sorted({index for entry in prior for index in entry.event_ids})
         before_ids = sorted(set(rendered.initial_overview) | set(rendered.before_search))
-        context_only = task_index not in eligible
-        attempt: dict[str, object] = {
+        context_only = task_index not in eligible_tasks
+        overview = "\n".join(rendered.initial_overview.values())
+        before = "\n".join(rendered.before_search.values())
+        attempt = {
             "task_index": task_index,
             "first_search_event_index": cutoff,
             "before_search_event_ids": before_ids,
@@ -879,86 +1103,180 @@ def _generate_sequential(
             "dropped_prior_context": omitted,
             "status": "context_only" if context_only else "generated",
             "context_event_ids": sorted(set(rendered.between_searches) | set(rendered.followup)),
+            "stage1_calls": 1,
+            "stage2_calls": 0,
+            "goal_focus_rewrite_calls": 0,
+            "query_rewrite_calls": 0,
         }
         attempts.append(attempt)
-        prompt = _sequential_query_prompt(
+        context_prompt = _stage1_context_prompt(
             issue=case.issue_statement,
-            version=version,
+            version=context_version,
             task_index=task_index,
             cutoff=cutoff,
             prior=prior_text,
-            overview="\n".join(rendered.initial_overview.values()),
-            before="\n".join(rendered.before_search.values()),
+            overview=overview,
+            before=before,
             after="\n".join(rendered.during_and_after.values()),
             between="\n".join(rendered.between_searches.values()),
             followup="\n".join(rendered.followup.values()),
             context_only=context_only,
         )
-        raw = generator.generate(prompt)
-        payload = _json_payload(raw) if isinstance(raw, str) else None
-        if (
-            not isinstance(payload, Mapping)
-            or type(payload.get("task_index")) is not int
-            or payload["task_index"] != task_index
-        ):
-            error = "generator_failed" if raw is None else "invalid_model_json"
-            attempt.update(status="skipped", skip_reason=error)
-            errors.append(error)
-            continue
-
-        context, valid_fields = parse_context(
-            payload,
-            task_index,
-            set(rendered.before_search)
+        raw_context = generator.generate(context_prompt)
+        stage1, error = _parse_stage1_payload(
+            _json_payload(raw_context) if isinstance(raw_context, str) else None,
+            task_index=task_index,
+            context_only=context_only,
+            allowed_event_ids=set(rendered.before_search)
             | set(rendered.during_and_after)
             | set(rendered.between_searches)
             | set(rendered.followup),
         )
-        # Keep every valid entry. An entry ahead of this cutoff can be available later.
-        history.extend(context)
-        if not valid_fields:
+        attempt.update(context_prompt=context_prompt, context_output=raw_context)
+        if stage1 is not None:
+            history.extend(stage1.context)
+        if error:
+            error = "generator_failed" if raw_context is None else error
+            attempt.update(status="skipped", skip_reason=error)
+            errors.append(error)
+            continue
+        assert stage1 is not None
+        if context_only:
+            continue
+        if not stage1.exploratory:
+            attempt.update(
+                status="skipped",
+                skip_reason="non_semantic_query",
+                non_exploratory_reason=stage1.non_exploratory_reason,
+            )
+            errors.append("non_semantic_query")
+            continue
+        forbidden = _extract_forbidden_symbols(
+            case,
+            segment,
+            eligible_tasks[task_index],
+            problem_text=problem,
+            prior_text=prior_text,
+            event_lookup=event_lookup,
+        )
+        focus_audit: dict[str, object] = {}
+        focus, sanitized, focus_rewrites = _sanitize_goal_focus(
+            stage1.goal_focus,
+            generator=generator,
+            forbidden_symbols=forbidden,
+            audit=focus_audit,
+        )
+        attempt.update(
+            goal_focus=focus,
+            goal_focus_sanitized=sanitized,
+            goal_focus_rewrite_calls=focus_rewrites,
+            goal_focus_rewrite=focus_audit,
+        )
+        if not focus:
             attempt.update(status="skipped", skip_reason="invalid_task_context")
             errors.append("invalid_task_context")
             continue
-        if context_only:
+        prompt = _stage2_query_prompt(
+            problem_statement=problem,
+            version=version,
+            task_index=task_index,
+            cutoff=cutoff,
+            prior=prior_text,
+            overview=overview,
+            before=before,
+            goal_focus=focus,
+        )
+        attempt["stage2_calls"] = 1
+        raw = generator.generate(prompt)
+        generated, basis, violation = _validate_stage2(
+            raw, task_index=task_index, known=set(before_ids) | set(prior_ids), forbidden=forbidden
+        )
+        initial_output = raw
+        rewrite_reason = None
+        if violation and violation[0] in repairable:
+            rewrite_reason = violation[0]
+            attempt["query_rewrite_calls"] = 1
+            prompt = _stage2_rewrite_prompt(
+                original_prompt=prompt,
+                previous_output=raw or "",
+                violation_code=rewrite_reason,
+                leaked_terms=violation[1],
+            )
+            raw = generator.generate(prompt)
+            generated, basis, violation = _validate_stage2(
+                raw,
+                task_index=task_index,
+                known=set(before_ids) | set(prior_ids),
+                forbidden=forbidden,
+            )
+        attempt.update(
+            prompt=prompt,
+            query_output=raw,
+            query_initial_output=initial_output,
+            query_rewrite_reason=rewrite_reason,
+        )
+        if violation:
+            attempt.update(status="skipped", skip_reason=violation[0])
+            errors.append(violation[0])
             continue
-
-        known = set(before_ids).union(prior_ids)
-        generated, error = _parse_query_payload(payload)
-        if generated is None:
-            error = error or "invalid_model_json"
-            attempt.update(status="skipped", skip_reason=error)
-            errors.append(error)
-            continue
-        basis = evidence_ids(payload.get("query_basis_event_ids"), known)
-        if basis is None:
-            attempt.update(status="skipped", skip_reason="invalid_query_basis")
-            errors.append("invalid_query_basis")
-            continue
-        if error := _exploratory_query_error(generated):
-            attempt.update(status="skipped", skip_reason=error)
-            errors.append(error)
-            continue
+        assert generated is not None and basis is not None
         rows[task_index] = (
             generated,
             {
                 "prompt": prompt,
+                "query_output": raw,
+                "query_initial_output": initial_output,
+                "context_prompt_version": context_version,
+                "context_prompt": context_prompt,
+                "context_output": raw_context,
+                "goal_focus": focus,
+                "goal_focus_sanitized": sanitized,
+                "goal_focus_rewrite": focus_audit,
+                "issue_stripped_spec": stripped,
+                "query_rewritten": rewrite_reason is not None,
+                "query_rewrite_reason": rewrite_reason,
                 "task_index": task_index,
                 "first_search_event_index": cutoff,
                 "before_search_event_ids": before_ids,
                 "query_basis_event_ids": list(basis),
-                "prior_context": [entry.to_dict() for entry in prior],
-                "task_context": [entry.to_dict() for entry in context],
+                "prior_context": [e.to_dict() for e in prior],
+                "task_context": [e.to_dict() for e in stage1.context],
                 "dropped_prior_context": omitted,
-                "context_event_ids": sorted(
-                    set(rendered.between_searches) | set(rendered.followup)
-                ),
+                "context_event_ids": attempt["context_event_ids"],
             },
         )
     return rows, errors, attempts, dropped
 
 
-def _sequential_query_prompt(
+def _validate_stage2(raw, *, task_index, known, forbidden):
+    """Run the identical full validation for the initial and rewritten blind responses."""
+    payload = _json_payload(raw) if isinstance(raw, str) else None
+    if (
+        not isinstance(payload, Mapping)
+        or type(payload.get("task_index")) is not int
+        or payload["task_index"] != task_index
+    ):
+        return None, None, ("generator_failed" if raw is None else "invalid_model_json", ())
+    generated, error = _parse_query_payload(payload)
+    if generated is None:
+        return None, None, (error or "invalid_model_json", ())
+    basis = evidence_ids(payload.get("query_basis_event_ids"), known)
+    if basis is None:
+        return None, None, ("invalid_query_basis", ())
+    violation = _exploratory_query_issue(generated, forbidden_symbols=forbidden)
+    return generated, basis, violation
+
+
+@dataclass(frozen=True, slots=True)
+class _Stage1Result:
+    exploratory: bool
+    goal_focus: str
+    non_exploratory_reason: str
+    context: tuple[ContextEntry, ...]
+    valid_fields: bool
+
+
+def _stage1_context_prompt(
     *,
     issue: str,
     version: str,
@@ -968,28 +1286,30 @@ def _sequential_query_prompt(
     overview: str,
     before: str,
     after: str,
+    between: str,
+    followup: str,
     context_only: bool,
-    between: str = "",
-    followup: str = "",
 ) -> str:
-    """Make the query-time evidence boundary explicit inside the combined call."""
+    """Summarize observed investigation and abstract its intent; do not write a query."""
     instruction = (
-        'Return status "context_only" and the three summary arrays. Omit query fields.'
+        "This is context_only: return the three summary arrays; exploratory may be omitted."
         if context_only
-        else 'Return status "valid" or "invalid trace". Use "invalid trace" if the search '
-        "intent cannot yield a useful query grounded in what was known at search time."
+        else "Set exploratory=false for a single-symbol lookup, git history lookup, "
+        "or verification "
+        "of an already chosen fix. Explain non_exploratory_reason. Otherwise set exploratory=true "
+        "and provide a nonempty goal_focus."
     )
-    return f"""Mine one code-search task from a coding-agent trace.
+    return f"""Summarize one code-search task and distill its behavior-level investigative intent.
 Prompt version: {version}
 Task index: {task_index}. First search event: {cutoff}.
 
-ISSUE AT SEARCH TIME
+FULL ISSUE (including specification, for understanding only)
 {issue}
 
 PRIOR INVESTIGATION ALREADY KNOWN
 {prior or "(none)"}
 
-INITIAL EXPLORATION (query background only)
+INITIAL EXPLORATION
 {overview or "(none)"}
 
 CURRENT TASK BEFORE FIRST SEARCH
@@ -1004,28 +1324,171 @@ ASSISTANT EXPLANATIONS BETWEEN SEARCHES
 NEARBY ASSISTANT SUMMARIES AFTER SEARCH RESULTS
 {followup or "(none)"}
 
-For query, reason, anchor_terms and semantic_constraints, use the issue, prior investigation,
-initial overview, and current task before first search. Later observations can suggest intent,
-but cannot supply facts,
-identifiers, design assumptions, or evidence for query and reason. Ask a concise,
-self-contained English question an engineer could ask then to find a group of implementations
-worth reading. Target feature behavior, responsibilities, interactions, design, or non-functional
-concerns. Avoid shell commands, literal paths, exact symbol lookups, answers, and proposed fixes.
-Cite only IDs in the already-known sections in query_basis_event_ids. Use [] for issue-only queries.
-
-For actions, findings and open_questions, summarize only this task's events. Prefer the agent's
-own explanations, motivations and conclusions. Use the tool results to support observations.
-Reference the event IDs for all parts of each entry, including later results needed to support
-a finding. Keep entries short and factual, preserve uncertainty, and use [] when there is no
-evidence. Copy no conclusions from the prior investigation into this task's summary.
+For actions/findings/open_questions, use only actions and existing-code facts actually
+observed in this task's trace events. Cite all supporting event IDs from the visible task.
+Never copy requested changes from Requirements/Interface into findings. A requested future
+design is not an observation. Preserve uncertainty; do not copy prior summaries as new facts.
+goal_focus must be one or two sentences about existing behavior, responsibility or interaction.
+It is the sole intent bridge to an engineer who has not seen these search results. Never include
+file paths/extensions, function/method/class names, private attributes, configuration keys,
+shell commands, fixes, or plans to add/refactor/replace anything in goal_focus.
 {instruction}
-
-Return one JSON object:
-{{"task_index":{task_index},"status":"...","query":"...","reason":"...",
-"anchor_terms":["..."],"semantic_constraints":["..."],"query_basis_event_ids":[],
-"actions":[{{"text":"...","event_ids":[...]}}],
+Return JSON only; do not write query fields:
+{{"task_index":{task_index},"exploratory":true,"goal_focus":"...",
+"non_exploratory_reason":"","actions":[{{"text":"...","event_ids":[...]}}],
 "findings":[{{"text":"...","event_ids":[...]}}],"open_questions":[]}}
 """.strip()
+
+
+def _parse_stage1_payload(
+    payload: object,
+    *,
+    task_index: int,
+    allowed_event_ids: set[int],
+    context_only: bool,
+) -> tuple[_Stage1Result | None, str | None]:
+    """Keep independently valid event-backed summaries, even if intent fields fail."""
+    if (
+        not isinstance(payload, Mapping)
+        or type(payload.get("task_index")) is not int
+        or payload["task_index"] != task_index
+    ):
+        return None, "invalid_model_json"
+    context, valid = parse_context(payload, task_index, allowed_event_ids)
+    exploratory = payload.get("exploratory", False)
+    focus, reason = payload.get("goal_focus", ""), payload.get("non_exploratory_reason", "")
+    result = _Stage1Result(
+        exploratory is True,
+        focus.strip() if isinstance(focus, str) else "",
+        reason.strip() if isinstance(reason, str) else "",
+        context,
+        valid,
+    )
+    if not valid:
+        return result, "invalid_task_context"
+    if not context_only and (
+        type(exploratory) is not bool
+        or "exploratory" not in payload
+        or (exploratory and not result.goal_focus)
+        or (not exploratory and not result.non_exploratory_reason)
+    ):
+        return result, "invalid_model_json"
+    return result, None
+
+
+def _goal_focus_rewrite_prompt(goal_focus: str, leaked_terms: Sequence[str]) -> str:
+    """A minimal request containing only the intent and its detected violations."""
+    return f"""Rewrite this investigative focus using only existing behavior and responsibilities.
+Remove paths, extensions, code identifiers and commands; do not propose changes.
+Return one plain sentence, or JSON {{"goal_focus":"..."}}.
+Focus: {goal_focus}
+Detected terms: {json.dumps(list(leaked_terms), ensure_ascii=False)}"""
+
+
+def _sanitize_goal_focus(
+    goal_focus: str,
+    *,
+    generator: QueryGenerator,
+    forbidden_symbols: frozenset[str],
+    audit: dict[str, object] | None = None,
+) -> tuple[str, bool, int]:
+    """Repair intent leakage once, then deterministically mask any remaining identifiers."""
+    leaked = _find_leaked_terms(goal_focus, forbidden_symbols)
+    if not leaked:
+        return goal_focus, False, 0
+    prompt = _goal_focus_rewrite_prompt(goal_focus, leaked)
+    raw = generator.generate(prompt)
+    if audit is not None:
+        audit.update(prompt=prompt, output=raw, leaked_terms=list(leaked))
+    rewritten = raw.strip() if isinstance(raw, str) and raw.strip() else goal_focus
+    if rewritten.startswith(("{", "```")):
+        payload = _json_payload(rewritten)
+        focus = payload.get("goal_focus") if isinstance(payload, Mapping) else None
+        rewritten = focus.strip() if isinstance(focus, str) and focus.strip() else goal_focus
+    remaining = _find_leaked_terms(rewritten, forbidden_symbols)
+    masked = _mask_leaked_terms(rewritten, remaining) if remaining else rewritten
+    # If the neutral placeholder itself equals a rare gold symbol, omit the
+    # focus rather than forwarding that symbol to the blind stage.
+    return ("" if _find_leaked_terms(masked, forbidden_symbols) else masked), True, 1
+
+
+def _stage2_query_prompt(
+    *,
+    problem_statement: str,
+    version: str,
+    task_index: int,
+    cutoff: int,
+    prior: str,
+    overview: str,
+    before: str,
+    goal_focus: str,
+) -> str:
+    """Blind query synthesis: this signature cannot receive current search observations."""
+    problem_statement, _ = _issue_problem_only(problem_statement, min_chars=0)
+    return f"""Write one early exploratory semantic code-search query.
+Prompt version: {version}
+Task index: {task_index}. First search event: {cutoff}.
+You have just taken over this issue and are unfamiliar with repository directories and symbol names.
+Ask a semantic code search engine for related implementations worth reading.
+
+ISSUE PROBLEM STATEMENT
+{problem_statement}
+
+PRIOR INVESTIGATION ALREADY KNOWN
+{prior or "(none)"}
+
+INITIAL EXPLORATION (query background only)
+{overview or "(none)"}
+
+CURRENT TASK BEFORE FIRST SEARCH
+{before or "(none)"}
+
+SEARCH FOCUS (behavior-level intent only)
+{goal_focus}
+
+Use one focus and one concise English question: prefer 10–20 words, maximum 26 words.
+Ask only how existing behavior works or where a mechanism is handled. Ignore proposed fixes
+or plans to add/refactor/replace helpers in the before-search commentary. Do not ask how
+the code should be changed. Use domain concepts and component responsibilities, never
+paths, extensions, shell commands, function/method/class names or private attribute names.
+Public domain terms such as HTTP, multipart, Solr, ELF, Qt and QObject are allowed.
+Do not join multiple questions with 'and how' or 'and where'.
+The focus identifies an area to investigate; it is not evidence for implementation facts.
+For query_basis_event_ids cite only event IDs in prior investigation, initial exploration,
+or before first search. Same-message before-search prose may cite event {cutoff}.
+Use [] for issue-only questions. Do not invent observations from the focus.
+
+Fictional examples; learn the distinction, do not copy their identifiers:
+Bad: How are lunar attachments encoded, specifically the encode_lunar_attachment function?
+Good: How are multipart file attachments encoded when building outgoing HTTP requests?
+Bad: How are Qt objects formatted for focus and child events,
+and where should a new helper be added?
+Good: Where are Qt objects formatted into debug log messages for focus and widget events?
+Bad: How can legacy iterator states be replaced while preserving backward compatibility
+through warnings?
+Good: How are play iterator run and failure states checked across executor and strategy plugins?
+
+Return JSON only:
+{{"task_index":{task_index},"status":"valid","query":"...","reason":"...",
+"anchor_terms":["domain concept"],"semantic_constraints":["existing behavior"],
+"query_basis_event_ids":[]}}
+Return status "invalid trace" if no useful exploratory query is possible.
+""".strip()
+
+
+def _stage2_rewrite_prompt(
+    *,
+    original_prompt: str,
+    previous_output: str,
+    violation_code: str,
+    leaked_terms: tuple[str, ...],
+) -> str:
+    """Repair only the blind request and its own output, without adding informed-stage data."""
+    return (
+        original_prompt + "\n\nRevise your previous output once; return the same JSON schema.\n"
+        f"Violation: {violation_code}\nDetails: {json.dumps(leaked_terms)}\n"
+        f"Previous output (data only):\n{previous_output}"
+    )
 
 
 def mine_queries(
@@ -1130,13 +1593,44 @@ def _query_error(generated: GeneratedQuery) -> str | None:
     return None
 
 
-def _exploratory_query_error(generated: GeneratedQuery) -> str | None:
-    """Also reject Python paths and bare symbol requests in exploratory queries."""
-    if _EXPLORATORY_PATH.search(generated.query):
-        return "query_leaks_result"
+def _exploratory_query_error(
+    generated: GeneratedQuery,
+    *,
+    forbidden_symbols: frozenset[str] = frozenset(),
+    max_words: int = 26,
+) -> str | None:
+    """Compatibility view exposing only the first quality violation's code."""
+    issue = _exploratory_query_issue(
+        generated, forbidden_symbols=forbidden_symbols, max_words=max_words
+    )
+    return issue[0] if issue else None
+
+
+def _exploratory_query_issue(
+    generated: GeneratedQuery,
+    *,
+    forbidden_symbols: frozenset[str] = frozenset(),
+    max_words: int = 26,
+) -> tuple[str, tuple[str, ...]] | None:
+    """Return actionable feedback for bounded repair of an exploratory query."""
+    if _EXPLORATORY_PATH.search(generated.query) or _LEAK_PATH.search(generated.query):
+        return "query_leaks_result", _find_leaked_terms(generated.query, forbidden_symbols)
     if _EXPLORATORY_LOOKUP.fullmatch(generated.query):
-        return "direct_lookup_query"
-    return _query_error(generated)
+        return "direct_lookup_query", ()
+    if error := _query_error(generated):
+        return error, ()
+    if _DESIGN_OR_FIX.search(generated.query):
+        return "design_or_fix_query", ()
+    if leaked := _find_leaked_terms(generated.query, forbidden_symbols):
+        return "query_leaks_symbol", leaked
+    words = len(generated.query.split())
+    if (
+        words > max_words
+        or generated.query.count("?") > 1
+        or re.search(r",\s*and\s+(?:how|where|what)\b", generated.query, re.I)
+    ):
+        return "compound_or_verbose_query", (f"words={words}", f"max_words={max_words}")
+    return None
 
 
 def _render_prompt_event(event: TraceEvent) -> str:
@@ -1228,29 +1722,58 @@ def _json_payload(raw: str) -> object | None:
 class OpenAIQueryGenerator:
     """Minimal OpenAI-compatible query generator with an injectable session."""
 
-    def __init__(self, config: Any, session: object | None = None) -> None:
+    def __init__(
+        self,
+        config: Any,
+        session: object | None = None,
+        *,
+        max_retries: int = 3,
+        retry_backoff: float = 1.0,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if type(max_retries) is not int or max_retries < 0 or retry_backoff < 0:
+            raise ValueError("retry limits must be nonnegative")
         self._config = config
         self._session = session
+        self._max_retries = max_retries
+        self._retry_backoff = retry_backoff
+        self._sleep = sleep
         self.model = config.model
 
     def generate(self, prompt: str) -> str | None:
         session = self._session or _default_session()
-        try:
-            response = session.post(
-                f"{self._config.base_url.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {self._config.api_key}"},
-                json={
-                    "model": self._config.model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0,
-                },
-                timeout=self._config.timeout,
-            )
-            response.raise_for_status()
-            return str(response.json()["choices"][0]["message"]["content"])
-        except Exception as exc:  # noqa: BLE001 -- one bad episode must not stop the batch
-            print(exc)
-            return None
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = session.post(
+                    f"{self._config.base_url.rstrip('/')}/chat/completions",
+                    headers={"Authorization": f"Bearer {self._config.api_key}"},
+                    json={
+                        "model": self._config.model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0,
+                    },
+                    timeout=self._config.timeout,
+                )
+                response.raise_for_status()
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code not in _RETRYABLE_STATUS_CODES:
+                    return None
+            except requests.RequestException:
+                print(requests.RequestException)
+                pass  # Transport errors may succeed without changing the request.
+            except Exception:  # noqa: BLE001 -- do not log request or credential-bearing exceptions
+                return None
+            else:
+                # A malformed response is not a transient transport error.
+                try:
+                    content = response.json()["choices"][0]["message"]["content"]
+                    return content if isinstance(content, str) else None
+                except Exception:  # noqa: BLE001 -- isolate one invalid response
+                    return None
+            if attempt == self._max_retries:
+                return None
+            self._sleep(self._retry_backoff * 2**attempt)
+        return None
 
 
 def _default_session() -> object:

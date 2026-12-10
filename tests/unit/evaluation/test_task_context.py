@@ -1,7 +1,115 @@
 """Assistant-only bounded additions to grouped-search prompts."""
 
+import pytest
+
 from evaluation.models import SearchTaskSegment, ToolCall, TraceCase, TraceEvent
 from evaluation.task_context import TraceContext
+
+
+@pytest.mark.parametrize("mode", ["text", "reasoning", "think", "native"])
+def test_cutoff_assistant_prose_is_placed_in_before_search_without_tool_call(mode):
+    calls = (ToolCall("a", "bash", "rg retry ."),)
+    if mode == "think":
+        calls = (ToolCall("t", "think", '{"thought":"Check how retries work"}'), *calls)
+    event = TraceEvent(
+        1,
+        "assistant",
+        "Check how retries work" if mode in {"text", "native"} else "",
+        tool_calls=calls if mode != "native" else (),
+        tool_name="bash" if mode == "native" else None,
+        tool_input="rg retry ." if mode == "native" else None,
+    )
+    raw = {
+        "trajectory": [
+            {"role": "user"},
+            {
+                "role": "assistant",
+                "reasoning_content": "Check how retries work" if mode == "reasoning" else "",
+            },
+        ]
+    }
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "trace",
+        "Issue",
+        "base",
+        (event, TraceEvent(2, "tool", "", tool_output="a.py", tool_call_id="a")),
+        raw,
+    )
+    rendered = TraceContext(case).render(SearchTaskSegment((1, 2), "Retry behavior", 1), 1)
+    assert "Check how retries work" in rendered.before_search[1]
+    assert "rg retry" not in rendered.before_search[1]
+    assert "rg retry" in rendered.during_and_after[1]
+    assert "Check how retries work" not in rendered.during_and_after[1]
+
+
+def test_cutoff_tool_only_event_leaves_before_search_empty():
+    event = TraceEvent(1, "assistant", "", tool_calls=(ToolCall("a", "bash", "rg retry ."),))
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "trace",
+        "Issue",
+        "base",
+        (event, TraceEvent(2, "tool", "", tool_call_id="a", tool_output="a.py")),
+        {},
+    )
+    rendered = TraceContext(case).render(SearchTaskSegment((1, 2), "Retry behavior", 1), 1)
+    assert 1 not in rendered.before_search
+    assert "rg retry" in rendered.during_and_after[1]
+
+
+def test_taskflow_after_call_prose_is_not_search_before_context():
+    from evaluation.trace_adapters.taskflow import _response_events
+
+    events = _response_events(
+        [
+            {"type": "message", "role": "assistant", "content": "BEFORE_CALL"},
+            {
+                "type": "function_call",
+                "call_id": "a",
+                "name": "bash",
+                "arguments": "rg secret_marker .",
+            },
+            {"type": "message", "role": "assistant", "content": "AFTER_CALL_SECRET"},
+        ],
+        1,
+    )
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "trace",
+        "Issue",
+        "base",
+        (*events, TraceEvent(3, "tool", "", tool_call_id="a", tool_output="a.py")),
+        {"provenance": {"source": "taskflow"}},
+    )
+    rendered = TraceContext(case).render(SearchTaskSegment((2, 3), "Mechanism", 2), 2)
+    assert "BEFORE_CALL" in rendered.before_search[1]
+    assert 2 not in rendered.before_search
+    assert "AFTER_CALL_SECRET" in rendered.during_and_after[2]
+    assert "rg secret_marker" in rendered.during_and_after[2]
+
+
+def test_native_text_fallback_is_an_argument_not_pre_search_thought():
+    event = TraceEvent(1, "assistant", "rg secret_marker .", "bash", tool_call_id="a")
+    case = TraceCase(
+        "org/repo",
+        "python",
+        "issue",
+        "trace",
+        "Issue",
+        "base",
+        (event, TraceEvent(2, "tool", "", tool_call_id="a", tool_output="a.py")),
+        {},
+    )
+    rendered = TraceContext(case).render(SearchTaskSegment((1, 2), "Mechanism", 1), 1)
+    assert 1 not in rendered.before_search
+    assert "rg secret_marker" in rendered.during_and_after[1]
 
 
 def test_group_context_keeps_agent_prose_and_stops_before_next_action():
