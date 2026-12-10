@@ -33,8 +33,8 @@ class TestIndexField:
         assert f"{IndexField.DOC}" == "doc"
 
     def test_the_value_set_is_constrained(self) -> None:
-        with pytest.raises(ValueError, match="body"):
-            IndexField("body")
+        with pytest.raises(ValueError, match="unknown_field"):
+            IndexField("unknown_field")
 
 
 class TestFieldWeights:
@@ -44,7 +44,7 @@ class TestFieldWeights:
         assert w.weight(IndexField.ANNOTATION) > w.weight(IndexField.DOC)
 
     def test_an_unknown_field_scores_0_rather_than_silently_1(self) -> None:
-        assert DEFAULT_FIELD_WEIGHTS.weight("body") == 0.0
+        assert DEFAULT_FIELD_WEIGHTS.weight("unknown_field") == 0.0
 
     def test_accepts_both_a_string_and_the_enum(self) -> None:
         w = DEFAULT_FIELD_WEIGHTS

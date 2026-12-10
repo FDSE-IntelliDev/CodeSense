@@ -75,7 +75,7 @@ def test_identity_quality_and_diagnostics_round_trip(tmp_path):
     )
     assert ctx.languages == ("java", "python")
     assert ctx.parse_diagnostics[0].span == (3, 0, 3, 5)
-    assert loaded.meta.format_version == 3
+    assert loaded.meta.format_version == 4
 
 
 def test_mixed_framework_scope_survives_reload(tmp_path):

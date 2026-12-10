@@ -36,9 +36,10 @@ from codesense.ql.store import (
 
 __all__ = ["Index", "IndexMeta"]
 
-#: Bumped when the on-disk shape changes incompatibly. Loading an index from a
-#: different version fails loudly rather than half-working.
-FORMAT_VERSION = 3
+#: Bumped when the on-disk shape changes. v4 adds low-weight `path` and `body`
+#: postings while keeping v3 artifacts readable for offline replay and inspection.
+FORMAT_VERSION = 4
+COMPATIBLE_FORMAT_VERSIONS = frozenset({3, 4})
 
 _INDEX_FILE = "index.json"
 _EXPANSION_FILE = "expansion.json"
@@ -99,7 +100,7 @@ class Index:
             )
         raw = json.loads(meta_file.read_text(encoding="utf-8"))
         version = raw.get("format_version", 0)
-        if version != FORMAT_VERSION:
+        if version not in COMPATIBLE_FORMAT_VERSIONS:
             raise ValueError(
                 f"index at {path} is format v{version}, this build reads v{FORMAT_VERSION}; "
                 "rebuild it"

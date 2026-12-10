@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from codesense.indexing.graph import GraphBuilder
-from codesense.indexing.postings import PostingTable, declaration_terms
+from codesense.indexing.postings import PostingTable, declaration_terms, path_terms
 from codesense.indexing.relations import build_relation_edges, deduplicate_edge_rows
 from codesense.lang.base import (
     Declaration,
@@ -198,6 +198,7 @@ def build_index(
                 "parse_status": "recovered" if record.scan.diagnostics.items else "complete",
             }
         )
+        postings.add_all(path_terms(record.path, split_identifier), file_id)
         in_file_edges.extend(
             {
                 "source_id": declaration_id,
@@ -363,7 +364,10 @@ def _scan_language(
             symbols.append(_symbol_row(symbol_id, declaration, path, root, language.name))
             declarations.append((declaration, symbol_id))
             stats.annotations += len(declaration.annotations)
-            postings.add_all(declaration_terms(declaration, split_identifier, language), symbol_id)
+            postings.add_all(
+                declaration_terms(declaration, split_identifier, language, file_path=relative),
+                symbol_id,
+            )
             if graph is not None:
                 graph.observe(declaration, symbol_id)
         indexed_files.append(

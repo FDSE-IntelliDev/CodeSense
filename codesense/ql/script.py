@@ -26,6 +26,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from codesense.ql.operators.select import KNOWN_ELEMENT_KINDS
+
 __all__ = [
     "DEFAULT_POLICY",
     "SAFE_BUILTINS",
@@ -69,7 +71,11 @@ BUILTIN_NAMES = (
 
 #: Operators and constructors the script may call.
 OPERATOR_NAMES = (
+    "boost",
+    "cohere",
     "eval_unit",
+    "match",
+    "project",
     "hop",
     "reach",
     "degree",
@@ -176,6 +182,12 @@ _FILENAME = "<compiled-query>"
 class ScriptError(Exception):
     """A script failed the checks, or failed while running."""
 
+    def __init__(self, message: str, *, kind: str = "runtime") -> None:
+        super().__init__(message)
+        if kind not in {"syntax", "validation", "budget", "runtime"}:
+            raise ValueError(f"unknown script error kind: {kind}")
+        self.kind = kind
+
 
 class _BudgetExceeded(Exception):
     """A script exceeded its step budget, usually a loop with no exit."""
@@ -238,11 +250,17 @@ def check(
     """
     policy = policy or DEFAULT_POLICY
     if source.count("\n") > policy.max_lines:
-        raise ScriptError(f"script exceeds {policy.max_lines} lines; not a compiled query")
+        raise ScriptError(
+            f"script exceeds {policy.max_lines} lines; not a compiled query", kind="validation"
+        )
     try:
         tree = ast.parse(source)
+        # ast.parse accepts context-invalid statements (return/break outside
+        # a function/loop). Pure compilation catches these without executing
+        # operators and keeps exported native files syntactically runnable.
+        compile(tree, _FILENAME, "exec")
     except SyntaxError as exc:
-        raise ScriptError(f"syntax error: {exc}") from exc
+        raise ScriptError(f"syntax error: {exc}", kind="syntax") from exc
 
     # Names the script defines are callable. The whitelist governs which
     # external capabilities are reachable, not the script's own internals --
@@ -251,17 +269,17 @@ def check(
 
     for node in ast.walk(tree):
         if isinstance(node, FORBIDDEN_NODES):
-            raise ScriptError(f"{type(node).__name__} is not allowed")
+            raise ScriptError(f"{type(node).__name__} is not allowed", kind="validation")
         if isinstance(node, ast.Attribute) and node.attr not in policy.attributes:
-            raise ScriptError(f"attribute .{node.attr} is not allowed")
+            raise ScriptError(f"attribute .{node.attr} is not allowed", kind="validation")
         if isinstance(node, ast.Name) and node.id.startswith("__"):
-            raise ScriptError(f"{node.id} is not allowed")
+            raise ScriptError(f"{node.id} is not allowed", kind="validation")
         if isinstance(node, ast.Call):
             target = node.func
             if isinstance(target, ast.Name) and target.id not in allowed:
-                raise ScriptError(f"calling {target.id}() is not allowed")
+                raise ScriptError(f"calling {target.id}() is not allowed", kind="validation")
             if isinstance(target, ast.Attribute) and target.attr not in policy.attributes:
-                raise ScriptError(f"calling .{target.attr}() is not allowed")
+                raise ScriptError(f"calling .{target.attr}() is not allowed", kind="validation")
     return tree
 
 
@@ -349,6 +367,26 @@ def validate_script(
         name = node.func.id
         if name in local_names:
             continue
+        if name in {"only", "project", "match"}:
+            for keyword in node.keywords:
+                if keyword.arg != "kind":
+                    continue
+                value = keyword.value
+                values = (
+                    value.elts if isinstance(value, (ast.Tuple, ast.List, ast.Set)) else [value]
+                )
+                for item in values:
+                    if (
+                        isinstance(item, ast.Constant)
+                        and isinstance(item.value, str)
+                        and item.value not in KNOWN_ELEMENT_KINDS
+                    ):
+                        diagnostics.append(
+                            (
+                                node.lineno,
+                                f"line {node.lineno}: {name}() unknown kind {item.value!r}",
+                            )
+                        )
         candidate = namespace.get(name)
         if not callable(candidate) or any(isinstance(arg, ast.Starred) for arg in node.args):
             continue
@@ -366,7 +404,9 @@ def validate_script(
         except TypeError as exc:
             diagnostics.append((node.lineno, f"line {node.lineno}: {name}() {exc}"))
     if diagnostics:
-        raise ScriptError("; ".join(message for _, message in sorted(diagnostics)))
+        raise ScriptError(
+            "; ".join(message for _, message in sorted(diagnostics)), kind="validation"
+        )
     return tree
 
 
@@ -389,7 +429,7 @@ def run_script(
         try:
             exec(compile(tree, _FILENAME, "exec"), scope)  # noqa: S102
         except _BudgetExceeded as exc:
-            raise ScriptError(str(exc)) from exc
+            raise ScriptError(str(exc), kind="budget") from exc
         except Exception as exc:  # noqa: BLE001 -- turn crashes into a handled error
             raise ScriptError(f"execution failed: {type(exc).__name__}: {exc}") from exc
     if RESULT_NAME not in scope:

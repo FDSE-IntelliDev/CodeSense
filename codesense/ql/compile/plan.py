@@ -24,7 +24,15 @@ from codesense.ql.compile.relation_endpoints import (
 )
 from codesense.ql.context import EvalContext
 from codesense.ql.frag import Frag
-from codesense.ql.operators import eval_unit, intent, project, reach, score_of, top
+from codesense.ql.operators import (
+    cohere,
+    eval_unit,
+    intent,
+    low_priority_kind_multipliers,
+    project,
+    rank_score,
+    score_of,
+)
 from codesense.ql.unit import QueryUnit
 
 __all__ = [
@@ -53,15 +61,28 @@ KIND_PREFERENCE = 0.3
 
 
 def _top_with_boost(
-    frag: Frag, limit: int, boosted: set[int], preferred: set[int] = frozenset()
+    frag: Frag,
+    limit: int,
+    boosted: set[int],
+    preferred: set[int] = frozenset(),
+    *,
+    ctx: EvalContext | None = None,
+    target: tuple[str, ...] = (),
 ) -> Frag:
     """Take the top n by lexical score times graph boost times kind preference."""
-    if not boosted and not preferred:
-        return top(frag, limit)
+    # Resolve ranking controls once per truncation, not once per candidate.
+    options = (
+        {}
+        if ctx is None
+        else {
+            "dedup_cross_unit": ctx.dedup_cross_unit_terms,
+            "kind_multipliers": low_priority_kind_multipliers(ctx, target),
+        }
+    )
     ordered = sorted(
         frag.nodes,
         key=lambda sid: (
-            -score_of(frag, sid)
+            -(score_of(frag, sid) if ctx is None else rank_score(frag, sid, **options))
             * (1 + BOOST * (sid in boosted))
             * (1 + KIND_PREFERENCE * (sid in preferred)),
             sid,
@@ -274,10 +295,13 @@ class Cohere(Step):
     def apply(self, ctx: EvalContext, state: State) -> None:
         if not state.current:
             return
-        ordered = sorted(state.current.nodes, key=lambda sid: (-score_of(state.current, sid), sid))
-        seeds = state.current.induced(ordered[: self.seeds])
-        near = reach(seeds, ctx, edge=list(self.edge), direction="any", hops=self.hops)
-        state.boosted |= set(near.nodes) & set(state.current.nodes)
+        state.current = cohere(
+            state.current,
+            ctx,
+            seeds=self.seeds,
+            edge=self.edge,
+            hops=self.hops,
+        )
 
 
 @dataclass(slots=True)
@@ -295,6 +319,7 @@ class Narrow(Step):
     limit: int | None = None
     by: str | None = None
     label: str = ""
+    target: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         parts = []
@@ -314,7 +339,14 @@ class Narrow(Step):
             {sid for sid, e in found.nodes.items() if e.kind in self.kind} if self.kind else set()
         )
         if self.limit:
-            found = _top_with_boost(found, self.limit, state.boosted, preferred)
+            found = _top_with_boost(
+                found,
+                self.limit,
+                state.boosted,
+                preferred,
+                ctx=ctx,
+                target=self.target,
+            )
         state.current = found
 
 

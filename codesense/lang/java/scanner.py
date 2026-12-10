@@ -47,6 +47,19 @@ _DOC_PREFIX = "/**"
 
 #: Declarations with a body, worth collecting calls from.
 _CALLABLE_KINDS = frozenset({"method", "constructor"})
+_JAVA_BODY_NOISE = frozenset({"this", "super", "null", "true", "false"})
+_JAVA_NESTED_BOUNDARIES = frozenset(
+    {
+        "method_declaration",
+        "constructor_declaration",
+        "class_declaration",
+        "interface_declaration",
+        "enum_declaration",
+        "record_declaration",
+        "annotation_type_declaration",
+        "class_body",
+    }
+)
 
 #: Java's modifier keywords. tree-sitter makes them node types in their own
 #: right, so "a modifiers child that is not an annotation" is a modifier --
@@ -137,6 +150,7 @@ class JavaDeclarationScanner:
                         uses.append(use)
                 elif child.type in JAVA_MODIFIERS:
                     modifiers.add(child.type)
+        body_identifiers, body_literals = _body_facts(node, kind, data)
         return Declaration(
             kind=kind,
             name=name,
@@ -154,6 +168,8 @@ class JavaDeclarationScanner:
             local_types=_local_types(node, data) if kind in _CALLABLE_KINDS else (),
             supertypes=_supertypes(node, data) if kind in _TYPE_KINDS else (),
             parameter_types=_parameter_types(node, data) if kind in _CALLABLE_KINDS else (),
+            body_identifiers=body_identifiers,
+            body_literals=body_literals,
         )
 
 
@@ -438,6 +454,53 @@ def _own_body(node: object) -> Iterator[object]:
             continue
         yield current
         stack.extend(current.children)
+
+
+def _body_facts(node: object, kind: str, data: bytes) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Collect direct body identifiers and string literals in one bounded AST walk.
+
+    Stops at nested type/callable declarations so inner classes and methods never
+    inflate an enclosing declaration's body terms.
+    """
+    roots: list[object] = []
+    if kind in _CALLABLE_KINDS:
+        body = node.child_by_field_name("body")  # type: ignore[attr-defined]
+        if body is not None:
+            roots.append(body)
+    elif kind == "field":
+        declarator = _child_of_type(node, "variable_declarator")
+        value = declarator.child_by_field_name("value") if declarator is not None else None  # type: ignore[attr-defined]
+        if value is not None:
+            roots.append(value)
+    else:
+        return (), ()
+
+    identifiers: dict[str, None] = {}
+    literals: dict[str, None] = {}
+    stack = list(reversed(roots))
+    while stack:
+        current = stack.pop()
+        node_type = current.type  # type: ignore[attr-defined]
+        if node_type in _JAVA_NESTED_BOUNDARIES:
+            continue
+        if node_type in ("identifier", "type_identifier"):
+            spelling = _text(current, data)
+            if len(spelling) >= 2 and spelling not in _JAVA_BODY_NOISE:
+                identifiers.setdefault(spelling, None)
+        elif node_type == "string_literal":
+            raw = _text(current, data)
+            if raw.startswith('"""') and raw.endswith('"""') and len(raw) >= 6:
+                content = raw[3:-3].strip()
+            elif len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+                content = raw[1:-1].strip()
+            else:
+                content = raw.strip()
+            if content:
+                literals.setdefault(content, None)
+            continue
+        # Preserve source order when popping from the stack.
+        stack.extend(reversed(current.children))  # type: ignore[attr-defined]
+    return tuple(identifiers), tuple(literals)
 
 
 def _annotation_use(

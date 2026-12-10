@@ -16,6 +16,46 @@ import pytest
 from codesense.ql import Edge, Element, Evidence, Frag, Path, UnitHit, Verdict
 
 
+def test_score_channels_deduplicates_same_structural_witness_across_scaled_paths():
+    evidence = Evidence(
+        tuple(
+            UnitHit(unit, signal, "same witness", field="graph", score=score, span=span)
+            for unit, signal, score, span in (
+                ("coherence", "structural", 0.20, (1, 1)),
+                ("coherence", "structural", 0.14, (2, 2)),
+                ("boost:ctx", "boost:ctx", 0.30, None),
+                ("boost:ctx", "boost:ctx", 0.21, None),
+            )
+        )
+    )
+    assert evidence.score_channels() == ({}, {"coherence": 0.20, "boost:ctx": 0.30})
+    assert dict(evidence.scores) == {"coherence": 0.20, "boost:ctx": 0.30}
+
+
+def test_score_channels_keeps_distinct_structural_channels_additive():
+    evidence = Evidence(
+        tuple(
+            UnitHit(unit, "structural", detail, field=field, score=score)
+            for unit, detail, field, score in (
+                ("boost:a", "one", "graph", 0.20),
+                ("boost:b", "one", "graph", 0.15),
+                ("coherence", "one", "graph", 0.20),
+                ("coherence#2", "one", "graph", 0.10),
+                ("coherence", "two", "graph", 0.05),
+                ("coherence", "one", "calls", 0.03),
+            )
+        )
+    )
+    assert dict(evidence.scores) == pytest.approx(
+        {
+            "boost:a": 0.20,
+            "boost:b": 0.15,
+            "coherence": 0.28,
+            "coherence#2": 0.10,
+        }
+    )
+
+
 def make_element(symbol_id: int, name: str = "") -> Element:
     return Element(
         symbol_id=symbol_id,

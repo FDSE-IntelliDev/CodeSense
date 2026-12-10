@@ -119,6 +119,21 @@ class UnitHit:
     field: str = ""
     score: float = 1.0
     span: tuple[int, int] | None = None
+    # Runtime scoring provenance; appended to preserve positional span callers.
+    term_weights: tuple[tuple[str, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        """Restore nested tuples after JSON decoding so evidence stays hashable."""
+        object.__setattr__(
+            self, "term_weights", tuple((token, weight) for token, weight in self.term_weights)
+        )
+
+    @property
+    def is_structural(self) -> bool:
+        """Signal identity is independent of arbitrary query-unit names."""
+        return self.signal in {"structural", "coherence", "boost"} or self.signal.startswith(
+            "boost:"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,19 +170,42 @@ class Evidence:
     def scores(self) -> Mapping[str, float]:
         """Scores per unit. Derived, never set directly.
 
-        When summary evidence (``signal == "combined"``) exists it wins and
-        nothing is summed. Summing is only one of three combine strategies,
-        and hard-coding it here would contradict whatever the unit declared
-        as well as double-count the summary itself.
+        A ``combined`` summary wins over a unit's raw base signals. Structural
+        increments remain additive even when a later branch reuses the same
+        unit name; they are not part of that unit's combine strategy.
+        """
+        base, structural = self.score_channels()
+        for unit, score in structural.items():
+            base[unit] = base.get(unit, 0.0) + score
+        return MappingProxyType(base)
+
+    def score_channels(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Separate combined base scores and additive structural increments.
+
+        Branch merges and projections may bring a lexical unit into the same
+        name as an earlier structural channel. Its combined summary must not
+        hide that increment, nor should lexical tokens bypass deduplication.
+        Returned dictionaries are derived copies, never mutable evidence.
         """
         combined: dict[str, float] = {}
         raw: dict[str, float] = {}
+        structural: dict[str, float] = {}
+        structural_witnesses: dict[tuple[str, str, str, str], float] = {}
         for hit in self.unit_hits:
-            if hit.signal == self.COMBINED:
+            if hit.is_structural:
+                # The same witness may arrive through differently scaled paths.
+                # Retain its strongest contribution, keeping the full trail.
+                key = (hit.unit, hit.signal, hit.detail, hit.field)
+                previous = structural_witnesses.get(key)
+                if previous is None or hit.score > previous:
+                    structural_witnesses[key] = hit.score
+            elif hit.signal == self.COMBINED:
                 combined[hit.unit] = max(combined.get(hit.unit, 0.0), hit.score)
             else:
                 raw[hit.unit] = raw.get(hit.unit, 0.0) + hit.score
-        return MappingProxyType({**raw, **combined})
+        for (unit, _, _, _), score in structural_witnesses.items():
+            structural[unit] = structural.get(unit, 0.0) + score
+        return {**raw, **combined}, structural
 
     def merge(self, other: Evidence) -> Evidence:
         """Merge two sets of evidence, order-preserving and deduplicated.

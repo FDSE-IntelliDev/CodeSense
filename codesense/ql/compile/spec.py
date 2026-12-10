@@ -237,7 +237,7 @@ def _unit(payload: dict[str, Any]) -> QueryUnit:
     satisfiers: list[object] = []
     terms = [t for t in payload.get("terms", ()) if isinstance(t, str) and t]
     if terms:
-        satisfiers.append(LexicalSatisfier(terms=tuple(Term(t.lower()) for t in terms)))
+        satisfiers.append(LexicalSatisfier(terms=tuple(Term(t) for t in terms)))
     annotations = [a for a in payload.get("annotations", ()) if isinstance(a, str) and a]
     if annotations:
         satisfiers.append(AnnotationSatisfier(names=tuple(annotations)))

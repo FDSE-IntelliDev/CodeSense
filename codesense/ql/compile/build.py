@@ -248,5 +248,5 @@ def _normalise(
         elif isinstance(item, ScoredTerm):
             found.append(Term(item.value, weight=item.score))
         elif isinstance(item, str):
-            found.append(Term(item.casefold()))
+            found.append(Term(item))
     return found

@@ -20,6 +20,19 @@ class PythonLanguage:
     skip_parts: tuple[str, ...] = ()
     indexed_kinds = frozenset({"class", "function", "method", "field", "variable"})
     container_kinds = frozenset({"class", "function", "method"})
+    # Published parser/resolver capability, independent of which edges happen
+    # to occur in one particular project snapshot.
+    relation_kinds = frozenset(
+        {
+            "calls",
+            "contains",
+            "references",
+            "imports",
+            "in_file",
+            "extends",
+            "overrides",
+        }
+    )
 
     def __init__(self, scanner: PythonDeclarationScanner | None = None) -> None:
         """Use an injected scanner or initialize the grammar on first scan."""

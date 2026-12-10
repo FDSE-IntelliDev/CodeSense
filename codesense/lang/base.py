@@ -255,6 +255,10 @@ class Declaration:
     definition_span: SourceSpan | None = None
     parse_status: str = "complete"
 
+    #: Direct body identifiers and string/bytes literals for low-weight body indexing.
+    body_identifiers: tuple[str, ...] = ()
+    body_literals: tuple[str, ...] = ()
+
 
 @dataclass(frozen=True, slots=True)
 class IndexedDeclaration:

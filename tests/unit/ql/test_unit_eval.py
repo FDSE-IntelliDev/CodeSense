@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -25,6 +25,196 @@ from codesense.ql.term_resolution import TermResolver
 from codesense.ql.unit import QueryUnit, Term
 
 TOTAL = 1718
+
+
+def _lexical_hits(frag):
+    return [h for h in frag.evidence_for(1).unit_hits if h.signal == "lexical"]
+
+
+def test_within_unit_dedup_collapses_exact_and_expansion_on_same_field_but_keeps_cross_field():
+    from codesense.ql.operators import match, score_of
+
+    ctx = make_context(
+        postings={"repr": [Posting(1, IndexField.NAME), Posting(1, IndexField.SIGNATURE)]},
+        expansion={"representation": [Expansion("repr", 0.8, "prefix")]},
+    )
+    terms = {"repr": 0.8, "representation": 0.8}
+    result = match(terms, ctx)
+    assert len(_lexical_hits(result)) == 2
+    assert {h.field for h in _lexical_hits(result)} == {"name", "signature"}
+    assert score_of(result, 1) == score_of(match({"repr": 0.8}, ctx), 1)
+    old = match(terms, replace(ctx, dedup_within_unit_terms=False))
+    assert len(_lexical_hits(old)) == 4
+    assert score_of(old, 1) > score_of(result, 1)
+
+
+def test_within_unit_dedup_collapses_case_variants_on_same_field():
+    from codesense.ql.operators import match, score_of
+
+    ctx = make_context(postings={"marc": [Posting(1, IndexField.NAME)]})
+    result = match({"MARC": 1.0, "marc": 1.0}, ctx)
+    assert len(_lexical_hits(result)) == 1
+    assert score_of(result, 1) == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("exact_weight,expected", [(1.0, 0.58125), (0.6, 0.41375), (0.1, 0.325)])
+def test_within_unit_dedup_handles_compound_subtoken_partial_overlap_across_weight_regimes(
+    exact_weight, expected
+):
+    from codesense.ql.operators import match, score_of
+
+    ctx = make_context(postings={t: [Posting(1, IndexField.NAME)] for t in ("job", "backend")})
+    result = match([("job", exact_weight), ("job_backend", 1.0)], ctx)
+    assert score_of(result, 1) == pytest.approx(expected)
+    hits = _lexical_hits(result)
+    assert len(hits) == (1 if exact_weight == 0.1 else 2)
+    assert all(sum(w for _, w in h.term_weights) == pytest.approx(h.score) for h in hits)
+    if exact_weight > 0.1:
+        assert hits[1].term_weights == (("backend", 0.1625),)
+        assert "job←job_backend" not in hits[1].detail
+        assert "backend←job_backend" in hits[1].detail
+
+
+def test_within_unit_dedup_compounds_share_each_landed_token_once():
+    from codesense.ql.operators import match
+
+    ctx = make_context(
+        postings={t: [Posting(1, IndexField.NAME)] for t in ("job", "backend", "worker")}
+    )
+    result = match(["job_backend", "job_worker"], ctx)
+    hits = _lexical_hits(result)
+    assert sorted(t for h in hits for t, _ in h.term_weights) == ["backend", "job", "worker"]
+    assert all(sum(w for _, w in h.term_weights) == pytest.approx(h.score) for h in hits)
+    reversed_result = match(["job_worker", "job_backend"], ctx)
+    assert sorted((h.detail, h.score) for h in hits) == sorted(
+        (h.detail, h.score) for h in _lexical_hits(reversed_result)
+    )
+
+
+def test_within_unit_dedup_preserves_distinct_landed_terms():
+    from codesense.ql.operators import match, score_of
+
+    ctx = make_context(
+        postings={t: [Posting(1, IndexField.NAME)] for t in ("repr", "representation")}
+    )
+    result = match(["repr", "representation"], ctx)
+    assert len(_lexical_hits(result)) == 2
+    assert score_of(result, 1) == pytest.approx(0.75)
+
+
+def test_within_unit_dedup_preserves_original_interleaved_field_order_and_score():
+    from codesense.ql.operators import match, score_of
+
+    ctx = make_context(
+        postings={
+            "one": [Posting(1, IndexField.NAME)],
+            "two": [Posting(1, IndexField.SIGNATURE)],
+            "three": [Posting(1, IndexField.NAME)],
+        }
+    )
+    terms = [("one", 0.1), ("two", 0.1), ("three", 0.2)]
+    old = match(terms, replace(ctx, dedup_within_unit_terms=False))
+    new = match(terms, ctx)
+    assert [h.field for h in _lexical_hits(new)] == ["name", "signature", "name"]
+    assert _lexical_hits(new) == _lexical_hits(old)
+    assert score_of(new, 1) == score_of(old, 1)
+
+
+def test_within_unit_dedup_preserves_independent_satisfier_combine_semantics():
+    unit = QueryUnit(
+        "q",
+        satisfiers=(
+            LexicalSatisfier(terms=(Term("repr", weight=0.8),)),
+            LexicalSatisfier(terms=(Term("repr", weight=0.4),)),
+        ),
+        combine="max",
+    )
+    ctx = make_context(postings={"repr": [Posting(1, IndexField.NAME)]})
+    result = eval_unit(unit, ctx)
+    assert result.evidence_for(1).scores["q"] == pytest.approx(0.4)
+
+
+@pytest.mark.parametrize(
+    "terms", ["cache", Term("cache"), ["cache"], (Term("cache"),), {"cache": 1.0}, [("cache", 1.0)]]
+)
+def test_match_normalizes_str_list_tuple_and_dict_terms(terms):
+    from codesense.ql.operators import match
+
+    ctx = make_context(postings={"cache": [Posting(1, IndexField.NAME)]})
+    frag = match(terms, ctx, kind="method", file="A.java")
+    assert set(frag.nodes) == {1} and frag.evidence_for(1).scores
+    assert not match(terms, ctx, language="python")
+    with pytest.raises((ValueError, TypeError)):
+        match([], ctx)
+    with pytest.raises(TypeError):
+        match([1], ctx)
+
+
+def test_match_auto_names_do_not_collide_for_different_term_sets():
+    from codesense.ql.operators import match
+
+    ctx = make_context(postings={"cache": [Posting(1, IndexField.NAME)]})
+    frag = match(["cache", "warm"], ctx) | match(["cache", "cold"], ctx)
+    assert len(frag.evidence_for(1).scores) == 2
+
+
+def test_constructors_accept_singleton_and_list_inputs():
+    lexical = LexicalSatisfier(terms=Term("cache"))
+    assert lexical.terms == (Term("cache"),)
+    assert QueryUnit("q", satisfiers=lexical).satisfiers == (lexical,)
+    assert QueryUnit("q", satisfiers=[lexical]).satisfiers == (lexical,)
+    assert AnnotationSatisfier(units=Term("cache"), names="Cache").names == ("Cache",)
+    assert ModifierSatisfier(modifiers="static").modifiers == ("static",)
+    with pytest.raises(TypeError):
+        LexicalSatisfier(terms=["cache"])
+
+
+def test_subtoken_combined_score_is_capped_below_exact():
+    from codesense.ql.operators import match, score_of
+
+    term = "RedGreenBlueYellow"
+    ctx = make_context(
+        elements=[make_element(1, term), make_element(2, "parts")],
+        postings={
+            term.casefold(): [Posting(1, IndexField.NAME)],
+            **{part: [Posting(2, IndexField.NAME)] for part in ("red", "green", "blue", "yellow")},
+        },
+        subtoken_cap=0.65,
+    )
+    result = match(term, ctx)
+    assert 0 < score_of(result, 2) <= 0.5 * 0.65
+    assert score_of(result, 2) < score_of(result, 1)
+    assert (
+        sum(h.score for h in result.evidence_for(2).unit_hits if h.signal != Evidence.COMBINED)
+        <= 0.5 * 0.65
+    )
+    generic = make_context(
+        postings={"red": [Posting(1, IndexField.NAME)], "green": [Posting(1, IndexField.NAME)]},
+        icf_floor=1.01,
+    )
+    assert not match("RedGreen", generic)
+
+
+@pytest.mark.parametrize("dfs", [(1, 1, 1), (45, 45, 45), (45, 90, 5)])
+@pytest.mark.parametrize("field", [IndexField.NAME, IndexField.CONTAINER])
+def test_subtoken_cap_respects_the_strongest_child_icf(dfs, field):
+    """Several common pieces must not outrank equally informative exact evidence."""
+    from codesense.ql.operators import match, score_of
+
+    postings = {
+        "redgreenblue": [Posting(sid, field) for sid in [1, *range(3, min(dfs) + 2)]],
+        **{
+            word: [Posting(sid, field) for sid in [2, *range(100, 99 + df)]]
+            for word, df in zip(("red", "green", "blue"), dfs, strict=True)
+        },
+    }
+    ctx = make_context(
+        elements=[make_element(1, "RedGreenBlue"), make_element(2, "parts")], postings=postings
+    )
+    frag = match("RedGreenBlue", ctx)
+    assert score_of(frag, 2) == pytest.approx(score_of(frag, 1) * 0.65)
+    assert score_of(frag, 2) > 0
+    assert score_of(frag, 2) < score_of(frag, 1)
 
 
 def make_element(symbol_id: int, name: str) -> Element:
@@ -384,9 +574,8 @@ class TestEvalUnit:
         assert not eval_unit(unit, ctx)
 
     def test_a_satisfier_of_the_wrong_type_raises(self) -> None:
-        unit = QueryUnit("perf", satisfiers=("not a satisfier",))
-        with pytest.raises(TypeError, match="satisfier of the wrong type"):
-            eval_unit(unit, self._ctx())
+        with pytest.raises(TypeError, match="satisfiers must contain Satisfier"):
+            QueryUnit("perf", satisfiers=("not a satisfier",))
 
     def test_the_resulting_fragment_takes_part_in_the_algebra(self) -> None:
         """Evaluating a unit gives a Frag directly, with no conversion."""
@@ -402,8 +591,12 @@ class TestEvalUnit:
 
 
 class TestEvidenceSerialisable:
-    """The design doc requires evidence to be serialisable -- it is written
-    to disk for people to inspect afterwards."""
+    """Evidence is serialized for inspection and must survive JSON round trips."""
+
+    def test_term_weights_round_trip_as_hashable_nested_tuples(self):
+        original = UnitHit("q", "lexical", "job", term_weights=(("job", 0.25), ("backend", 0.1)))
+        decoded = UnitHit(**json.loads(json.dumps(asdict(original))))
+        assert decoded == original and hash(decoded) == hash(original)
 
     def test_evidence_round_trips_through_json(self) -> None:
         hit = UnitHit(unit="io", signal="lexical", detail="buf", field="name", score=0.5)

@@ -38,7 +38,7 @@ class Term:
     reason: str = ""
 
     def __post_init__(self) -> None:
-        if not self.value:
+        if not isinstance(self.value, str) or not self.value.strip():
             raise ValueError("Term.value must not be empty")
 
 
@@ -59,6 +59,18 @@ class QueryUnit:
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("QueryUnit.name must not be empty")
+        # Delay this import: Satisfier uses Term from this module.
+        from codesense.ql.satisfiers.base import Satisfier
+
+        object.__setattr__(self, "satisfiers", _tuple_of(self.satisfiers, Satisfier, "satisfiers"))
+
+
+def _tuple_of(value: object, item_type: type, label: str) -> tuple:
+    """Accept a known singleton or a list/tuple, rejecting arbitrary iterables."""
+    items = (value,) if isinstance(value, item_type) else value
+    if not isinstance(items, (list, tuple)) or any(not isinstance(x, item_type) for x in items):
+        raise TypeError(f"{label} must contain {item_type.__name__} instances")
+    return tuple(items)
 
 
 @dataclass(frozen=True, slots=True)

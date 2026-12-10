@@ -74,6 +74,18 @@ class JavaLanguage:
     )
 
     container_kinds = frozenset({"class", "interface", "enum", "record", "annotation_type"})
+    relation_kinds = frozenset(
+        {
+            "calls",
+            "contains",
+            "references",
+            "imports",
+            "in_file",
+            "extends",
+            "implements",
+            "overrides",
+        }
+    )
 
     def __init__(self, scanner: JavaDeclarationScanner | None = None) -> None:
         self._scanner = scanner

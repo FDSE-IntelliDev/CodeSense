@@ -13,6 +13,8 @@ the script narrowed harder than the plan.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from codesense.ql import Edge, Element, IndexField
@@ -41,6 +43,152 @@ from codesense.ql.store import (
 from codesense.ql.unit import QueryUnit, Term
 
 TOTAL = 400
+
+
+@pytest.mark.parametrize("edge", ["calls", "references", "imports"])
+@pytest.mark.parametrize(
+    "controls", [{}, {"project_backward_decay": 0.6, "project_hub_fanout_pivot": 2.0}]
+)
+def test_planned_backward_project_matches_emitted_script_with_damping(edge, controls):
+    from codesense.ql.operators import eval_unit, rank_score
+
+    # Use the real result-relation plan and emitted executable statements.
+    ctx = replace(relation_context((Edge(1, 2, edge), Edge(3, 2, edge))), **controls)
+    anchor = weighted_unit("anchor", "related", 1.0)
+    execution = Plan(
+        steps=(EvalUnit(anchor, seed=True), ResolveResultRelation("anchor", "source", (edge,)))
+    )
+    spec = QuerySpec(
+        query="callers",
+        units=(anchor,),
+        result_relation=ResultRelation("anchor", "source", (edge,)),
+    )
+    expected = execution.run(ctx).current
+    namespace = {"ctx": ctx}
+    exec(to_script(execution, spec), namespace)
+    actual = namespace["answer"]
+    assert list(actual.nodes) == list(expected.nodes)
+    assert {sid: rank_score(actual, sid) for sid in actual.nodes} == {
+        sid: rank_score(expected, sid) for sid in expected.nodes
+    }
+    anchor_frag = eval_unit(anchor, ctx)
+    assert all(
+        rank_score(actual, sid)
+        == pytest.approx(rank_score(anchor_frag, 2) * ctx.project_backward_decay)
+        for sid in actual.nodes
+    )
+    assert actual.nodes  # Equality of two empty results would hide a broken projection.
+
+
+@pytest.mark.parametrize(
+    "controls",
+    [
+        {},
+        {
+            "cohere_boost": 0.6,
+            "dedup_cross_unit_terms": False,
+            "low_priority_kind_weight": 1.0,
+            "dedup_within_unit_terms": False,
+        },
+    ],
+)
+@pytest.mark.parametrize("target", [(), ("variable",)])
+def test_emitted_script_matches_plan_under_stage_b_ranking_controls(controls, target):
+    from codesense.ql.compile import Intent
+    from codesense.ql.operators import rank_score
+
+    ctx = replace(relation_context((Edge(1, 2, "references"), Edge(1, 3, "calls"))), **controls)
+    elements = ctx.symbols.get_many((1, 2, 3))
+    ctx = replace(
+        ctx,
+        symbols=InMemorySymbolStore(
+            [replace(e, kind="variable" if sid == 3 else "function") for sid, e in elements.items()]
+        ),
+    )
+    units = (
+        weighted_unit("kind_weights", "source", 1.0),
+        weighted_unit("cohere", "related", 0.7),
+        weighted_unit("rank_score", "also-related", 0.65),
+        weighted_unit("low_priority_kind_multipliers", "source", 0.8),
+    )
+    execution = Plan(
+        steps=(
+            *(EvalUnit(u, seed=i == 0) for i, u in enumerate(units)),
+            Boost("kind_weights", "cohere", edge=("references",), hops=(1, 1)),
+            Cohere(seeds=1, edge=("calls",), hops=(1, 1)),
+            Narrow(limit=2, target=target),
+            Intent("relevant"),
+        )
+    )
+    spec = QuerySpec(query="q", units=units, target=target)
+    namespace = {"ctx": ctx}
+    exec(to_script(execution, spec), namespace)
+    actual, expected = namespace["answer"], execution.run(ctx).current
+    assert set(actual.nodes) == set(expected.nodes)
+    for sid in expected.nodes:
+        assert actual.evidence_for(sid) == expected.evidence_for(sid)
+        assert rank_score(actual, sid, dedup_cross_unit=ctx.dedup_cross_unit_terms) == rank_score(
+            expected, sid, dedup_cross_unit=ctx.dedup_cross_unit_terms
+        )
+
+
+@pytest.mark.parametrize("mode", ["fields", "combine", "annotation", "modifier", "term_metadata"])
+def test_emitted_script_preserves_satisfier_contracts_and_unrounded_scores(mode):
+    from codesense.ql.satisfiers import AnnotationSatisfier, ModifierSatisfier
+
+    ctx = replace(make_context(), declaration_count=403)
+    if mode == "fields":
+        unit = QueryUnit(
+            "q", satisfiers=(LexicalSatisfier(terms=(Term("static"),), fields=(IndexField.NAME,)),)
+        )
+    elif mode == "combine":
+        unit = QueryUnit(
+            "q",
+            combine="max",
+            satisfiers=(
+                LexicalSatisfier(terms=(Term("rare"),)),
+                LexicalSatisfier(terms=(Term("common"),)),
+            ),
+        )
+    elif mode == "annotation":
+        unit = QueryUnit(
+            "q",
+            satisfiers=(
+                AnnotationSatisfier(
+                    units=(Term("static", weight=0.876543219),),
+                    names=("@Cacheable",),
+                    weight=0.123456789,
+                ),
+            ),
+        )
+    elif mode == "term_metadata":
+        unit = QueryUnit(
+            "q",
+            satisfiers=(
+                LexicalSatisfier(
+                    terms=(
+                        Term(
+                            "rare",
+                            source="synonym",
+                            reason="a detailed explanation containing spaces " * 6,
+                            weight=0.123456789,
+                        ),
+                    )
+                ),
+            ),
+        )
+    else:
+        unit = QueryUnit(
+            "q", satisfiers=(ModifierSatisfier(modifiers=("static",), weight=0.123456789),)
+        )
+    spec = QuerySpec(query="q", units=(unit,), target=("method",), limit=20)
+    execution = plan(spec, ctx)
+    expected = execution.run(ctx).current
+    ns = {"ctx": ctx}
+    exec(to_script(execution, spec), ns)
+    actual = ns["answer"]
+    assert set(actual.nodes) == set(expected.nodes)
+    assert actual.evidence == expected.evidence
 
 
 def make_context(*, with_file_target: bool = False) -> EvalContext:
@@ -432,6 +580,11 @@ class TestEquivalence:
 
     def test_cohere_unions_with_an_earlier_boost(self) -> None:
         ctx = relation_context((Edge(1, 2, "references"), Edge(1, 3, "calls")))
+        # This fixture tests planner/emitter graph algebra, with intentionally
+        # disjoint synthetic terms; "also-related" must not expand to "related".
+        from dataclasses import replace
+
+        ctx = replace(ctx, subtoken_fallback=False, cohere_boost=0.6)
         src = weighted_unit("src", "source", 1.0)
         first = weighted_unit("dst", "related", 0.7)
         second = weighted_unit("coherent", "also-related", 0.65)
@@ -518,6 +671,7 @@ class TestReadability:
         )
 
         assert source.count("boosted = set()") == 1
-        assert source.count("boosted |=") == 3
+        assert source.count("boosted |=") == 2
+        assert "frag = cohere(frag, ctx," in source
         assert "relation_destinations(" in source
         assert "boosted = set(near.nodes)" not in source

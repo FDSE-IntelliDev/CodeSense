@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Sequence
+from dataclasses import replace
 
 import pytest
 
-from codesense.ql import Edge, Element, Frag, IndexField
+from codesense.ql import Edge, Element, Evidence, Frag, IndexField, UnitHit
 from codesense.ql.compile import (
     Boost,
     Cohere,
@@ -29,6 +30,7 @@ from codesense.ql.compile.plan import State
 from codesense.ql.compile.spec import normalise_hops, normalise_kinds, normalise_target
 from codesense.ql.compile.validate import relation_lift, validate_relations
 from codesense.ql.context import EvalContext
+from codesense.ql.satisfiers import LexicalSatisfier
 from codesense.ql.store import (
     InMemoryEdgeStore,
     InMemoryExpansionTable,
@@ -36,8 +38,119 @@ from codesense.ql.store import (
     InMemorySymbolStore,
     Posting,
 )
+from codesense.ql.unit import QueryUnit, Term
 
 TOTAL = 1000
+
+
+@pytest.mark.parametrize("name", ["normal", "coherence", "boost:lexical"])
+def test_planned_cohere_channels_cannot_collide_with_lexical_unit_names(name):
+    from codesense.ql.operators import eval_unit, rank_score
+
+    ctx = make_context({"source": [1], "neighbor": [2]}, (Edge(1, 2, "calls"),))
+    units = [
+        QueryUnit(n, satisfiers=(LexicalSatisfier(terms=(Term(t),), weight=w),))
+        for n, t, w in (("source", "source", 1.0), (name, "neighbor", 0.9))
+    ]
+    frag = eval_unit(units[0], ctx) | eval_unit(units[1], ctx)
+    state = State(current=frag)
+    Cohere(seeds=1).apply(ctx, state)
+    assert rank_score(state.current, 2, dedup_cross_unit=True) == pytest.approx(1.08)
+    Narrow(limit=1).apply(ctx, state)
+    assert set(state.current.nodes) == {2}
+
+
+@pytest.mark.parametrize("boost", [0.2, 0.6])
+def test_cohere_step_writes_coherence_evidence_using_context_boost_without_mutating_boosted(boost):
+    ctx = replace(make_context({}, (Edge(1, 2, "calls"),)), cohere_boost=boost)
+    frag = Frag(
+        nodes={i: ctx.symbols.get(i) for i in (1, 2)},
+        evidence={
+            1: Evidence(unit_hits=(UnitHit("q", "lexical", "a", score=0.8),)),
+            2: Evidence(unit_hits=(UnitHit("q", "lexical", "b", score=0.4),)),
+        },
+    )
+    state = State(current=frag, boosted={1})
+    Cohere(seeds=1).apply(ctx, state)
+    assert state.boosted == {1}
+    assert state.current.evidence_for(2).scores["coherence"] == pytest.approx(0.4 * boost)
+
+
+@pytest.mark.parametrize(
+    "dedup,weight,target,winner",
+    [
+        (True, 0.5, (), 2),
+        (False, 1.0, (), 1),
+        (True, 0.5, ("variable",), 1),
+    ],
+)
+def test_narrow_uses_dedup_and_kind_multipliers_and_exempts_explicit_variable_target(
+    dedup, weight, target, winner
+):
+    ctx = replace(make_context({}), dedup_cross_unit_terms=dedup, low_priority_kind_weight=weight)
+    frag = Frag(
+        nodes={
+            1: Element(1, "v", "variable", "a.py", (1, 1)),
+            2: Element(2, "f", "function", "a.py", (2, 3)),
+        },
+        evidence={
+            1: Evidence(
+                unit_hits=tuple(
+                    UnitHit(u, "lexical", "a", score=0.4, field="name", term_weights=(("a", 0.4),))
+                    for u in ("one", "two")
+                )
+            ),
+            2: Evidence(unit_hits=(UnitHit("one", "lexical", "b", score=0.3),)),
+        },
+    )
+    state = State(current=frag)
+    Narrow(limit=1, target=target).apply(ctx, state)
+    assert set(state.current.nodes) == {winner}
+
+
+@pytest.mark.parametrize("kind", ["variable", "field"])
+def test_planner_preserves_explicit_variable_and_field_targets_before_intent_narrow(kind):
+    ctx = make_context({"wanted": range(1, 62), "other": range(62, 122)})
+    ctx = replace(
+        ctx,
+        cohere_boost=0,
+        symbols=InMemorySymbolStore(
+            [
+                replace(e, kind=kind if e.symbol_id < 62 else "function")
+                for e in ctx.symbols.get_many(range(1, TOTAL + 1)).values()
+            ]
+        ),
+    )
+    query = QuerySpec(
+        query="q",
+        units=(
+            QueryUnit(
+                "q",
+                satisfiers=(
+                    LexicalSatisfier(
+                        terms=(
+                            Term("wanted", weight=0.8),
+                            Term("other", weight=0.6),
+                        )
+                    ),
+                ),
+            ),
+        ),
+        target=(kind,),
+        concept="relevant",
+        limit=20,
+    )
+    execution = plan(query, ctx)
+    result = execution.run(ctx).current
+    assert len(result) == 20
+    assert all(e.kind == kind for e in result.nodes.values())
+    assert all(step.target == query.target for step in execution.steps if isinstance(step, Narrow))
+    from codesense.ql.compile import to_script
+
+    namespace = {"ctx": ctx}
+    exec(to_script(execution, query), namespace)
+    assert namespace["answer"].evidence == result.evidence
+    assert set(namespace["answer"].nodes) == set(result.nodes)
 
 
 def make_context(

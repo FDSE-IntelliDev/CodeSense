@@ -20,6 +20,18 @@ from codesense.ql.script import (
 
 
 class TestControlFlow:
+    def test_validate_script_rejects_unknown_literal_kind_and_allows_contract_kinds(self):
+        from codesense.ql.operators import match, only, project
+
+        namespace = {"only": only, "project": project, "match": match, "ctx": None, "x": None}
+        for operator in ("only(x", "project(x, ctx", "match('x', ctx"):
+            for bad in ('"module"', '["method", "func"]'):
+                with pytest.raises(ScriptError, match="kind"):
+                    validate_script(f"answer = {operator}, kind={bad})", namespace)
+            for good in ('"enum"', '"callable"', '["function", "type"]', "None"):
+                validate_script(f"answer = {operator}, kind={good})", namespace)
+        validate_script("k = 'module'\nanswer = only(x, kind=k)", namespace)
+
     """QL is built on Python precisely for its expressiveness. Control flow
     has to be allowed."""
 
@@ -59,6 +71,29 @@ class TestControlFlow:
 
 
 class TestBudget:
+    @pytest.mark.parametrize("source", ["return match('parse')", "break", "continue"])
+    def test_compile_context_errors_fail_before_execution(self, source):
+        from codesense.search import _namespace
+        from tests.unit.test_index import make_index
+
+        with pytest.raises(ScriptError) as caught:
+            validate_script(source, _namespace(make_index().to_context()))
+        assert caught.value.kind == "syntax"
+
+    @pytest.mark.parametrize(
+        "source,kind",
+        [
+            ("answer = (", "syntax"),
+            ("import os", "validation"),
+            ("while True:\n    pass", "budget"),
+            ("answer = 1 / 0", "runtime"),
+        ],
+    )
+    def test_script_error_carries_structured_kind(self, source, kind):
+        with pytest.raises(ScriptError) as caught:
+            run_script(source, {}, policy=ScriptPolicy(max_steps=20))
+        assert caught.value.kind == kind
+
     """With loops allowed, the hazard is non-termination -- handled by a
     budget, not a syntax ban."""
 
@@ -117,6 +152,17 @@ class TestIsolation:
 
 
 class TestContract:
+    @pytest.mark.parametrize("operator", ["only", "project", "match"])
+    def test_literal_kind_sets_are_checked_before_execution(self, operator):
+        from codesense.search import _namespace
+        from tests.unit.test_index import make_index
+
+        namespace = _namespace(make_index().to_context())
+        arg = '"buf"' if operator == "match" else 'match("buf")'
+        with pytest.raises(ScriptError, match="unknown kind.*module"):
+            validate_script(f'answer = {operator}({arg}, kind={{"function", "module"}})', namespace)
+        validate_script(f'answer = {operator}({arg}, kind={{"function", "method"}})', namespace)
+
     @pytest.mark.parametrize(
         ("source", "expected"),
         [

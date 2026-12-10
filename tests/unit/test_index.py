@@ -140,8 +140,14 @@ class TestRoundTrip:
 
 
 class TestLoadFailures:
-    def test_current_format_is_v3(self) -> None:
-        assert FORMAT_VERSION == 3
+    def test_current_format_is_v4_and_reads_v3(self, tmp_path: Path) -> None:
+        assert FORMAT_VERSION == 4
+        make_index().save(tmp_path)
+        raw = json.loads((tmp_path / "meta.json").read_text())
+        raw["format_version"] = 3
+        (tmp_path / "meta.json").write_text(json.dumps(raw))
+        loaded = Index.load(tmp_path)
+        assert loaded.meta.format_version == 3
 
     def test_a_directory_without_meta_is_not_an_index(self, tmp_path: Path) -> None:
         with pytest.raises(FileNotFoundError, match="not an index directory"):
@@ -152,7 +158,7 @@ class TestLoadFailures:
         reason."""
         make_index().save(tmp_path)
         raw = json.loads((tmp_path / "meta.json").read_text())
-        raw["format_version"] = FORMAT_VERSION - 1
+        raw["format_version"] = 2
         (tmp_path / "meta.json").write_text(json.dumps(raw))
         with pytest.raises(ValueError, match="rebuild it"):
             Index.load(tmp_path)

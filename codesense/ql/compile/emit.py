@@ -36,7 +36,7 @@ from codesense.ql.compile.plan import (
 from codesense.ql.compile.relation_endpoints import is_legacy_relation
 from codesense.ql.compile.spec import QuerySpec
 from codesense.ql.satisfiers.lexical import AnnotationSatisfier, LexicalSatisfier, ModifierSatisfier
-from codesense.ql.unit import QueryUnit
+from codesense.ql.unit import QueryUnit, Term
 
 __all__ = ["to_script"]
 
@@ -46,8 +46,12 @@ compiled from: {query}
 index: {index}
 """
 from codesense.ql.compile import Intent
+from codesense.ql.fields import IndexField
 from codesense.ql.compile.relation_endpoints import relation_destinations, resolve_result_endpoint
-from codesense.ql.operators import eval_unit, intent, project, reach, score_of, top
+from codesense.ql.operators import (
+    cohere, eval_unit, intent, low_priority_kind_multipliers,
+    project, rank_score, reach, score_of, top,
+)
 from codesense.ql.satisfiers import AnnotationSatisfier, LexicalSatisfier, ModifierSatisfier
 from codesense.ql.unit import QueryUnit, Term
 '''
@@ -59,6 +63,7 @@ _ORCHESTRATION_NAMES = frozenset(
         "boosted_frag",
         "ctx",
         "frag",
+        "kind_weights",
         "near",
         "preferred",
         "target_boosted",
@@ -69,11 +74,15 @@ _IMPORTED_NAMES = frozenset(
     (
         "AnnotationSatisfier",
         "Intent",
+        "IndexField",
         "LexicalSatisfier",
         "ModifierSatisfier",
         "QueryUnit",
         "Term",
         "eval_unit",
+        "cohere",
+        "low_priority_kind_multipliers",
+        "rank_score",
         "intent",
         "project",
         "reach",
@@ -146,50 +155,61 @@ def _comment(text: str, width: int = 76) -> str:
 
 
 def _unit_source(unit: QueryUnit, identifier: str) -> str:
-    parts = [f'{identifier} = QueryUnit(\n    "{unit.name}",']
+    parts = [f"{identifier} = QueryUnit(\n    {unit.name!r},"]
     if unit.concept:
         parts.append(f'    concept="{_escape(unit.concept)}",')
     parts.append("    satisfiers=(")
     for satisfier in unit.satisfiers:
         parts.append(_satisfier_source(satisfier))
     parts.append("    ),")
+    if unit.combine != "noisy_or":
+        parts.append(f"    combine={unit.combine!r},")
     parts.append(")")
     return "\n".join(parts)
 
 
 def _satisfier_source(satisfier: object) -> str:
     if isinstance(satisfier, LexicalSatisfier):
-        terms = ", ".join(
-            f'Term("{t.value}", weight={t.weight:.2f})' if t.weight != 1.0 else f'Term("{t.value}")'
-            for t in satisfier.terms
-        )
-        return _wrap(f"LexicalSatisfier(terms=({terms},), weight={satisfier.weight:.3f}),")
+        terms = ", ".join(_term_source(t) for t in satisfier.terms)
+        fields = ""
+        if satisfier.fields is not None:
+            field_names = ", ".join(f"IndexField({str(f)!r})" for f in satisfier.fields)
+            fields = f", fields=({field_names},)" if field_names else ", fields=()"
+        return _wrap(f"LexicalSatisfier(terms=({terms},), weight={satisfier.weight!r}{fields}),")
     if isinstance(satisfier, AnnotationSatisfier):
         names = ", ".join(f'"{n}"' for n in satisfier.names)
-        units = ", ".join(f'Term("{t.value}")' for t in satisfier.units)
+        units = ", ".join(_term_source(t) for t in satisfier.units)
         args = []
         if units:
             args.append(f"units=({units},)")
         if names:
             args.append(f"names=({names},)")
-        return _wrap(f"AnnotationSatisfier({', '.join(args)}, weight={satisfier.weight:g}),")
+        return _wrap(f"AnnotationSatisfier({', '.join(args)}, weight={satisfier.weight!r}),")
     if isinstance(satisfier, ModifierSatisfier):
         mods = ", ".join(f'"{m}"' for m in satisfier.modifiers)
-        return _wrap(f"ModifierSatisfier(modifiers=({mods},), weight={satisfier.weight:g}),")
+        return _wrap(f"ModifierSatisfier(modifiers=({mods},), weight={satisfier.weight!r}),")
     return _wrap(f"{satisfier!r},")
 
 
+def _term_source(term: Term) -> str:
+    """Retain the full typed term contract and round-trippable float weights."""
+    args = [f'"{_escape(term.value)}"']
+    if term.source != "literal":
+        args.append(f"source={term.source!r}")
+    if term.weight != 1.0:
+        args.append(f"weight={term.weight!r}")
+    if term.reason:
+        args.append(f"reason={term.reason!r}")
+    return f"Term({', '.join(args)})"
+
+
 def _wrap(text: str, indent: str = "        ") -> str:
-    return "\n".join(
-        textwrap.wrap(
-            text,
-            width=92,
-            initial_indent=indent,
-            subsequent_indent=indent + "    ",
-            break_long_words=False,
-            break_on_hyphens=False,
-        )
-    )
+    """Indent a constructor expression without splitting Python literals.
+
+    Prose word wrapping can break a quoted term/reason into invalid Python;
+    a longer executable expression preserves the actual typed contract.
+    """
+    return indent + text
 
 
 def _step_source(step: Step, identifiers: _Identifiers) -> str:
@@ -201,16 +221,13 @@ def _step_source(step: Step, identifiers: _Identifiers) -> str:
         # Union, not intersection -- units land on different elements
         return f"{matches} = eval_unit({name}, ctx)\nfrag = frag | {matches}"
     if isinstance(step, Cohere):
-        # Only mark the neighbourhood; ranking happens once, in `Narrow`,
-        # matching `Plan` semantics (`Cohere` fills state.boosted, `Narrow`
-        # consumes it)
+        # Canonical coherence writes real evidence; explicit Boost is separate.
         return "\n".join(
             [
                 f"# structural coherence: top {step.seeds} as seeds, "
                 f"{step.hops[0]}-{step.hops[1]} hops out",
-                f"near = reach(top(frag, {step.seeds}), ctx,",
-                f'             edge={list(step.edge)!r}, direction="any", hops={step.hops!r})',
-                "boosted |= set(near.nodes) & set(frag.nodes)",
+                f"frag = cohere(frag, ctx, seeds={step.seeds}, "
+                f"edge={step.edge!r}, hops={step.hops!r})",
             ]
         )
 
@@ -249,7 +266,7 @@ def _step_source(step: Step, identifiers: _Identifiers) -> str:
     if isinstance(step, Narrow):
         if not step.limit:
             return ""
-        lines = []
+        lines = [f"kind_weights = low_priority_kind_multipliers(ctx, {step.target!r})"]
         multiplier = "(1 + 0.6 * (s in boosted))"
         if step.kind:
             lines.append(
@@ -261,7 +278,9 @@ def _step_source(step: Step, identifiers: _Identifiers) -> str:
         lines.append(
             f"frag = frag.induced(sorted(\n"
             f"    frag.nodes,\n"
-            f"    key=lambda s: (-score_of(frag, s) * {multiplier}, s),\n"
+            f"    key=lambda s: (-rank_score(frag, s,\n"
+            f"        dedup_cross_unit=ctx.dedup_cross_unit_terms,\n"
+            f"        kind_multipliers=kind_weights) * {multiplier}, s),\n"
             f")[:{step.limit}])"
         )
         return "\n".join(lines)

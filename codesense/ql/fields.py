@@ -31,6 +31,8 @@ class IndexField(str, Enum):
     ANNOTATION = "annotation"
     ANNOTATION_ARG = "annotation_arg"
     MODIFIER = "modifier"
+    PATH = "path"
+    BODY = "body"
 
     def __str__(self) -> str:
         return self.value
@@ -52,6 +54,8 @@ class FieldWeights:
     signature: float = 0.6
     container: float = 0.5
     doc: float = 0.3
+    path: float = 0.25
+    body: float = 0.18
 
     def weight(self, field: IndexField | str) -> float:
         """Weight of one field. Unknown fields weigh 0 rather than silently 1."""
@@ -67,6 +71,8 @@ class FieldWeights:
                 IndexField.SIGNATURE.value: self.signature,
                 IndexField.CONTAINER.value: self.container,
                 IndexField.DOC.value: self.doc,
+                IndexField.PATH.value: self.path,
+                IndexField.BODY.value: self.body,
             }
         )
 

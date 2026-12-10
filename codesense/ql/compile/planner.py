@@ -187,7 +187,12 @@ def plan(
 
     if spec.concept:
         steps.append(
-            Narrow(kind=spec.kinds or None, limit=INTENT_INPUT_CAP, by=useful[0].unit.name)
+            Narrow(
+                kind=spec.kinds or None,
+                limit=INTENT_INPUT_CAP,
+                by=useful[0].unit.name,
+                target=spec.target,
+            )
         )
         why.append(f"cap at {INTENT_INPUT_CAP} before judging: intent costs thousands of lookups")
         steps.append(Intent(spec.concept, max_items=INTENT_INPUT_CAP))
@@ -196,14 +201,16 @@ def plan(
             "calling an LLM, and every step before it saves money"
         )
     elif spec.kinds and not spec.target:
-        steps.append(Narrow(kind=spec.kinds, limit=spec.limit, by=useful[0].unit.name))
+        steps.append(
+            Narrow(kind=spec.kinds, limit=spec.limit, by=useful[0].unit.name, target=spec.target)
+        )
     elif not spec.target:
-        steps.append(Narrow(limit=spec.limit or 100, by=useful[0].unit.name))
+        steps.append(Narrow(limit=spec.limit or 100, by=useful[0].unit.name, target=spec.target))
 
     if spec.target:
         steps.append(ProjectTarget(spec.target))
         why.append("project to the hard result target before applying the public result limit")
-        steps.append(Narrow(limit=spec.limit or 100, by=useful[0].unit.name))
+        steps.append(Narrow(limit=spec.limit or 100, by=useful[0].unit.name, target=spec.target))
 
     return Plan(steps=tuple(steps), reasoning=tuple(why))
 

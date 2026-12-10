@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from tree_sitter import Node
 
 _DEFINITIONS = frozenset({"class_definition", "function_definition"})
+_PYTHON_BODY_NOISE = frozenset({"self", "cls", "None", "True", "False"})
 _CONDITIONAL_STATEMENTS = frozenset(
     {"if_statement", "match_statement", "try_statement", "while_statement", "with_statement"}
 )
@@ -131,6 +132,7 @@ class _Context:
     owner: DeclarationKey | None = None
     conditional: bool = False
     walrus_scope: ScopeFact | None = None
+    in_body: bool = False
 
 
 class _Scan:
@@ -144,11 +146,14 @@ class _Scan:
         self.uses: list[UseFact] = []
         self.diagnostics: list[ScanDiagnostic] = []
         self.calls: dict[DeclarationKey, list[Invocation]] = defaultdict(list)
+        self.body_identifiers: dict[DeclarationKey, dict[str, None]] = defaultdict(dict)
+        self.body_literals: dict[DeclarationKey, dict[str, None]] = defaultdict(dict)
+        self._docstring_spans: set[tuple[int, int]] = set()
         self.recovered = 0
         self.skipped = 0
 
     def run(self, root: Node) -> ScanResult:
-        """Walk statements in source order and finalize per-declaration body calls."""
+        """Walk statements in source order and finalize per-declaration body facts."""
         self.scopes.append(ScopeFact("module", None, "module", _span(root)))
         context = _Context(self.scopes[0])
         for child in root.children:
@@ -159,7 +164,19 @@ class _Scan:
             assert definition is not None
             key = DeclarationKey(declaration.qualified_name, definition.line, definition.column)
             calls = self.calls.get(key)
-            declarations.append(replace(declaration, calls=tuple(calls)) if calls else declaration)
+            body_idents = self.body_identifiers.get(key)
+            body_lits = self.body_literals.get(key)
+            if calls or body_idents or body_lits:
+                declarations.append(
+                    replace(
+                        declaration,
+                        calls=tuple(calls) if calls else declaration.calls,
+                        body_identifiers=tuple(body_idents) if body_idents else (),
+                        body_literals=tuple(body_lits) if body_lits else (),
+                    )
+                )
+            else:
+                declarations.append(declaration)
         return ScanResult(
             tuple(declarations),
             scopes=tuple(self.scopes),
@@ -167,6 +184,23 @@ class _Scan:
             uses=tuple(self.uses),
             diagnostics=ScanDiagnostics(tuple(self.diagnostics), self.recovered, self.skipped),
         )
+
+    def record_body_identifier(self, spelling: str, context: _Context) -> None:
+        """Attribute direct body identifiers without crossing nested declaration scopes."""
+        if (
+            not context.in_body
+            or context.owner is None
+            or len(spelling) < 2
+            or spelling in _PYTHON_BODY_NOISE
+        ):
+            return
+        self.body_identifiers[context.owner].setdefault(spelling, None)
+
+    def record_body_literal(self, literal: str, context: _Context) -> None:
+        """Attribute direct body string/bytes literals to their owning declaration."""
+        if not context.in_body or context.owner is None or not literal:
+            return
+        self.body_literals[context.owner].setdefault(literal, None)
 
     def text(self, node: Node) -> str:
         """Decode a slice of the one UTF-8 input buffer."""
@@ -215,6 +249,7 @@ class _Scan:
                 context.scope.scope_id, kind, spelling, span, context.owner, qualifier, target_kind
             )
         )
+        self.record_body_identifier(spelling, context)
         if (
             kind == "calls"
             and context.owner is not None
@@ -309,6 +344,18 @@ class _Scan:
             for child in node.children:
                 if child != keyword:
                     self.walk(child, context)
+        elif kind == "string":
+            if (node.start_byte, node.end_byte) not in self._docstring_spans:
+                parts = [
+                    self.text(child)
+                    for child in node.named_children
+                    if child.type == "string_content"
+                ]
+                if parts:
+                    self.record_body_literal(" ".join(parts).strip(), context)
+            for child in node.named_children:
+                if child.type == "interpolation":
+                    self.walk(child, context)
         elif kind != "comment" and node.is_named:
             self.children(node, context)
 
@@ -358,16 +405,17 @@ class _Scan:
         spelling = self.text(name)
         lexical_name = _qualified(context.container, spelling)
         key = _key(lexical_name, node)
-        enclosing = replace(context, owner=key)
+        enclosing = replace(context, owner=key, in_body=False)
         is_class = node.type == "class_definition"
         scope = self.new_scope(node, context, "class" if is_class else "function", key)
-        inner = _Context(scope, lexical_name, key)
+        inner = _Context(scope, lexical_name, key, in_body=False)
         kind = "class" if is_class else "method" if context.scope.kind == "class" else "function"
         span = _span(display)
         decorators = self.decorators(display, enclosing, spelling, kind)
         bases = node.child_by_field_name("superclasses")
         supertypes = self.bases(bases, enclosing) if bases is not None else ()
         signature = self.data[node.start_byte : colon.end_byte].decode("utf-8")
+        doc = self.docstring(body, mark_skip=True)
         self.declarations.append(
             Declaration(
                 spelling,
@@ -376,7 +424,7 @@ class _Scan:
                 span.end_line,
                 context.container,
                 signature,
-                self.docstring(body),
+                doc,
                 frozenset({"async"}) if node.children[0].type == "async" else frozenset(),
                 decorators,
                 supertypes=supertypes,
@@ -399,9 +447,9 @@ class _Scan:
         for child in node.children:
             if child.start_byte >= colon.end_byte and child != body:
                 self.diagnose(child)
-        self.walk(body, inner)
+        self.walk(body, replace(inner, in_body=True))
 
-    def docstring(self, body: Node) -> str:
+    def docstring(self, body: Node, *, mark_skip: bool = False) -> str:
         """Read the immediate opening string statement without interpreting source."""
         statement = next((child for child in body.named_children if child.type != "comment"), None)
         if statement is None or statement.type != "expression_statement":
@@ -421,6 +469,9 @@ class _Scan:
             if self.text(children[0]).lower().startswith(("b", "f")):
                 return ""
             contents.append("".join(self.text(c) for c in children if c.type == "string_content"))
+        if mark_skip:
+            for string in strings:
+                self._docstring_spans.add((string.start_byte, string.end_byte))
         return "".join(contents)
 
     def decorators(
@@ -549,9 +600,10 @@ class _Scan:
                 if indexed:
                     key = self.variable(node, name, context)
                     if len(targets) == 1:
-                        expression_context = replace(context, owner=key)
+                        expression_context = replace(context, owner=key, in_body=True)
                 else:
                     self.bind(name, binding_context, "assignment")
+                    self.record_body_identifier(self.text(name), context)
             if node.type == "augmented_assignment":
                 self.walk(target, context)
             else:

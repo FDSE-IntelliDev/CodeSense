@@ -8,15 +8,74 @@ and graph operators (``hop(io, disk)``) with no conversion step.
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 
 from codesense.ql.combine import combine
 from codesense.ql.context import EvalContext
 from codesense.ql.frag import Evidence, Frag, UnitHit
+from codesense.ql.operators.select import only
 from codesense.ql.satisfiers.base import Satisfier
-from codesense.ql.unit import QueryUnit
+from codesense.ql.satisfiers.lexical import LexicalSatisfier
+from codesense.ql.unit import QueryUnit, Term
 
-__all__ = ["eval_unit"]
+__all__ = ["eval_unit", "match"]
+
+
+def _match_terms(terms: object) -> tuple[Term, ...]:
+    """Normalize only the documented flat term forms; never iterate a string."""
+    values = terms.items() if isinstance(terms, Mapping) else terms
+    if isinstance(values, (str, Term)):
+        values = (values,)
+    elif not isinstance(terms, (Mapping, Sequence)):
+        raise TypeError("match terms must be a string, Term, sequence or mapping")
+    result = []
+    for value in values:
+        if isinstance(value, Term):
+            result.append(value)
+        elif isinstance(value, str):
+            result.append(Term(value))
+        elif (
+            isinstance(value, (list, tuple))
+            and len(value) == 2
+            and isinstance(value[0], str)
+            and isinstance(value[1], (int, float))
+            and not isinstance(value[1], bool)
+        ):
+            result.append(Term(value[0], weight=value[1]))
+        else:
+            raise TypeError("match terms must contain strings, Terms or (string, weight) pairs")
+    if not result:
+        raise ValueError("match terms must not be empty")
+    return tuple(result)
+
+
+def _match_name(terms: tuple[Term, ...]) -> str:
+    """Encode the complete weighted sequence without delimiter collisions."""
+    return "match:" + json.dumps([(t.value, t.source, t.weight) for t in terms], ensure_ascii=False)
+
+
+def match(
+    terms: object,
+    ctx: EvalContext,
+    *,
+    name: str = "",
+    concept: str = "",
+    weight: float = 0.5,
+    kind: str | Sequence[str] | None = None,
+    language: str | None = None,
+    file: str | Sequence[str] | None = None,
+) -> Frag:
+    """Flat lexical retrieval with full unit evidence and optional attribute filters."""
+    normalized = _match_terms(terms)
+    unit = QueryUnit(
+        name or _match_name(normalized),
+        concept=concept,
+        satisfiers=LexicalSatisfier(normalized, weight=weight),
+    )
+    return only(eval_unit(unit, ctx), kind=kind, language=language, file=file)
+
 
 #: How several term hits inside one satisfier accumulate.
 #:

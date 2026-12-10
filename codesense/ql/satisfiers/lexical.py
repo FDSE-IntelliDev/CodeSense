@@ -14,7 +14,7 @@ from typing import ClassVar
 from codesense.ql.context import EvalContext
 from codesense.ql.fields import IndexField
 from codesense.ql.satisfiers.base import SATISFIERS, HitsBySymbol, Satisfier, collect_term_hits
-from codesense.ql.unit import Term
+from codesense.ql.unit import Term, _tuple_of
 
 __all__ = ["AnnotationSatisfier", "LexicalSatisfier", "ModifierSatisfier"]
 
@@ -41,6 +41,9 @@ class LexicalSatisfier(Satisfier):
     terms: tuple[Term, ...]
     weight: float = 0.5
     fields: tuple[IndexField, ...] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "terms", _tuple_of(self.terms, Term, "terms"))
 
     def hits(self, unit: str, ctx: EvalContext) -> HitsBySymbol:
         return collect_term_hits(
@@ -79,6 +82,10 @@ class AnnotationSatisfier(Satisfier):
     units: tuple[Term, ...] = ()
     names: tuple[str, ...] = ()
     weight: float = 0.9
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "units", _tuple_of(self.units, Term, "units"))
+        object.__setattr__(self, "names", _tuple_of(self.names, str, "names"))
 
     def hits(self, unit: str, ctx: EvalContext) -> HitsBySymbol:
         return collect_term_hits(
@@ -122,6 +129,9 @@ class ModifierSatisfier(Satisfier):
 
     modifiers: tuple[str, ...] = ()
     weight: float = 0.6
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "modifiers", _tuple_of(self.modifiers, str, "modifiers"))
 
     def hits(self, unit: str, ctx: EvalContext) -> HitsBySymbol:
         return collect_term_hits(
