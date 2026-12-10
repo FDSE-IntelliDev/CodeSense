@@ -1,5 +1,115 @@
 # CodeSense Changelog
 
+## 2026-12-10 — 饥饿池先补齐再重排修复与 `brief`/`codegen` 提示词语义收口
+
+- **修复饥饿候选池被 Rerank 过早屏蔽补全的顺序缺陷**：在 `codesense/search.py` 中将 `CODEGEN_ROUTES` 的 `_backfill_codegen` 调整至可选 Stage 2B `_rerank_snippets` 之前——当脚本自身命中数不足 `limit` 时，先用词法补齐填充候选池并标记 `source="backfill"`（通过 `ctx.symbols.get_many()` 单次批量补齐元数据、在 `_materialise_ordered()` 中保真回落），再交由 Rerank 统一提权与去噪；非饥饿池（`len(hits) >= limit`）零开销跳过并保持 `supplementation=None` 兼容，重排成功后不二次补齐。同步加固 `scripts/evaluation.py` 中 `primary_hits` 评分保护。
+- **收口 `brief.py` 与 `codegen.py` 提示词契约（方向 A）**：`RetrievalBrief` 改为按返回语义原则区分 `core`/`context`（不因流程次要而降级明确请求的主体，也不把依赖/锚点自动升级为 `core`）；`codegen.py` 明确泛化动作词在存在领域锚点时优先用于辅助打分（显式标识符与唯一查询概念豁免），移除可机械照抄的 `boost(base, reach(context, ...))` 模板并禁止将独立返回主体仅放入 `boost` 分支。
+- **阶段验收与验证**：补齐饥饿池先补齐再重排、评估审计组合及提示词契约单测；QL 隔离、`tests/unit/llm/`、`test_expansion_and_rerank.py`、`test_search.py`、`test_cli.py`、`test_evaluation_script.py` 与 `test_file_target_queries.py` 共 `460` 项全部通过，修改文件 `ruff check` / `ruff format --check` 全绿。Python（16 题）与 Java Open-SWE（12 题）跨语言评测均达到阶段性收口标准。
+
+## 2026-12-09 — 分阶段 Thinking 控制与分层保留 Snippet Rerank
+
+- `LlmConfig` 与 brief/codegen/compiler/judge/rerank 五个客户端支持独立 `enable_thinking`：默认 `None` 不发字段；构造器用 `INHERIT_THINKING` 区分继承与显式 `None` 覆盖，三处校验拒绝字符串/整数隐式转换。各模块修复调用继承所属阶段设置；CLI `--{stage}-thinking auto/on/off` 与评估顶部参数、报告 config / Viewer meta 同步透传。
+- Rerank Prompt 改为 high/medium/low 分层保留，明确截断或缺失片段不作为删除依据；合法条目全量解析去重、稳定按层排序后再截断，避免后段 high 被提前丢弃。`rerank_min_keep` 默认 `10`，可通过 CLI / 评估参数调整（`0` 关闭），仅保数量、不保文件覆盖；静态补入不伪造 LLM 层级。
+- 沿用 `SearchResult.rerank → route_result.rerank`，补充 LLM 选中数、静态补入数、有效底线、层级计数及文件保留/删除清单，fallback 同结构记录；评估透传仅向支持关键字的适配器发送可选参数，兼容 positional-only 同名参数。相关测试及 QL 隔离共 `457` 项通过，Ruff / 格式检查通过，QL 源码未改动。真实质量、延迟与 token 收益尚待冻结完整候选池后的正交消融验证。
+- 最终全仓 `2121` 项通过，保留 `4` 项既有失败（CodeGraph 启动超时及三项手动脚本路径断言），`118` 项 slow 测试按默认配置排除；未执行真实模型调用。
+
+## 2026-12-08 — Claude 源码范围对称性、`PATH`/`BODY` 索引字段与扩展候选池/可选 Snippet Rerank
+
+- **Claude 基线源码范围对称性**：`ClaudeProjectManager` 新增 `include_test_files`（默认 `False`），生产模式导出至独立 `__prod` 快照目录并复用 `codesense/source/scope.py`（支持 `.gitignore` 反向放行如 `!vendor/infogami/`）与 `is_test_source` 裁剪测试与默认忽略目录，安全清理因裁剪悬空的仓内符号链接（保留越界链接拦截）；Manifest 升级至 v3 记录 `source_scope_policy` 与 `excluded_file_counts`，`ClaudeRunner` 强校验范围一致性，多报告对比页新增 `source_scope_policy` 不一致告警。离线核验 11 份真实 TaskFlow 快照全部生产 gold 100% 保留。
+- **索引字段 `IndexField.PATH` 与有界 `IndexField.BODY`**：`codesense/ql/fields.py` 新增低权重 `path=0.25` 与 `body=0.18`（可通过 `FieldWeights` 独立消融）；Python/Java 扫描器在单遍 AST 中提取不跨嵌套声明的 `body_identifiers` 与 `body_literals`，`postings.py` 实现四步确定性字面量过滤与 `BODY_TERM_LIMIT=48` 硬配额；索引格式升级至 `FORMAT_VERSION=4` 并保持对 v3 离线只读兼容（在线评估自动升级重建）。
+- **扩展候选池与可选 Snippet Rerank**：解耦 `limit`（`topK`）与 `pool_margin`（默认 15，不再锁死 20），`codegen` 提示词与收口及 Rerank 候选窗口统一复用 `limit + pool_margin`；新增纯标准库 `codesense/ql/expansion.py` 实现 Stage 1 零 LLM 大类归一化 Owner Class Roll-up + 主文件聚簇与 Stage 2A Top-3 MRR 护盾/槽位配额保护静态重排；新增 `codesense/source/snippets.py` 与 `codesense/llm/rerank.py` 实现默认关闭（CLI `--rerank` / `scripts/evaluation.py` `RERANK = False`）的单次 LLM Listwise 片段重排，接入 `UsageTracker`（stage `"rerank"`）与 `pre_rerank` 审计快照。
+- **验证**：新增 `test_path_and_body_fields.py`、`test_expansion_and_rerank.py` 及 Claude 生产范围回归单测；`ruff check .`、`ruff format --check .`、`tests/contract/test_ql_isolation.py` 全通过；全仓 `tests/contract/` + `tests/unit/` 仅保留原有 3 项手动脚本默认路径断言失败。
+
+## 2026-12-08 — 统一 Token 消耗统计与 Viewer 展示
+
+- 增量同步设计 §5.3：报告新增与完整上报子集一致的 `matched_gold_counts`；Viewer 展示文件/函数单位命中成本与唯一输入召回效率。历史 normalized summary 校验成本子集一致后仅补缺失计数，不覆盖已有统计或写回原文件。实时、单报告和对比总表接入共享原生 SVG Pareto 图，支持质量/成本/刻度切换、家族轨迹、非支配前沿、悬停/聚焦明细及不可比提示；折算权重仍只用于展示。
+- 增量验收补充质量/计时实际样本数与逐结果计时范围证据，修复部分上报误判零 LLM、不同维度分母混用及 wall/search 来源混用；亚秒延迟显示实际秒值。11 项新增测试与 59 项相关回归通过，Ruff/格式/QL 隔离通过；全仓 `2047` 项通过，仅保留 `3` 项既有手动路径断言失败（CodeGraph 超时测试本轮通过）。
+- 新增 `token-usage:1`，将 OpenAI / Anthropic 的未缓存输入、缓存写入、缓存读取及输出归一化为互斥桶；思考 token 不重复累加。CodeSense 按 query 隔离记录 brief、understanding、codegen、repair、judge 的实际请求，失败或 lexical 降级前的消耗仍保留；缺失上报与真实零消耗分开。
+- Claude 优先按 session 中去重的 API message ID 计数，兼容 `num_turns` 回退；CodeGraph 及无 judge 的 lexical 显式记录零消耗。评估报告新增有效 query 的消耗分布、上报覆盖数和包括失败 query 的已知累计；轮次与 token 均值各自标明有效覆盖范围。
+- 实时、离线及对比 viewer 新增可展开的折算 Token 与 LLM 轮次，支持缓存、输出及阶段明细；折算仅用于展示，不作为价格或写入原始报告。旧 Claude 数据在内存中补算，已有统计及磁盘文件保持不变，旧 CodeSense 缺失 runtime 时显示未知。
+- 离线核验历史 Claude 报告 16/16 条记录，折算均值约 `70,777`；64 条旧 CodeSense 路由记录保持缺失 runtime。独立审查后补齐搜索、评分和产物归档异常的已知成本保留。Ruff、格式和 QL 隔离门禁通过；全仓 `2035` 项通过，仍有原有 `4` 项 CodeGraph 超时 / 手动脚本路径配置失败。检索算子、排序及索引格式不变。
+
+## 2026-12-07 — Claude 基线协议 v2（起始行校验与可审计规范化）
+
+- `evaluation/claude/protocol.py` 升级为 `claude-search-v2`：Schema 与 Prompt 改为仅要求 1-based 起始行 `line`，移除必填 `end_line`（消除 Claude `Read` 工具尾换行 `+1` 口径差异及未读至声明末尾导致的 `end_line` 倒挂/超界误杀）；`kind` 枚举补齐 `variable` 与 `field` 以对齐 CodeSense 声明类型。
+- 守住硬边界：路径越界、缺失文件、非法类型及起始行 `line` 超出文件行数（空文件允许 `line=1`）仍整题判 `protocol_error`；对兼容输入的异常可选 `end_line`（尾换行 `+1` 钳位、倒挂/超界丢弃）、`file` 命中非空 `name` 置空及重复元素保序去重，改为可审计规范化并写入 `protocol_warnings` 与 `notes`。
+- 验证：98 项 Claude 单测、`ruff check .`、`ruff format --check .` 通过；使用新解析器离线复测 4 份历史 Claude 报告全部 27 例 `protocol_error` 原始 `stdout.bin`，27/27 均通过校验并输出对应审计告警。全仓 `pytest` 仅保留 4 项修改前既有失败（1 项 CodeGraph 0.3s 超时与 3 项手动脚本默认路径变更）。
+
+## 2026-12-07 — 反向依赖投影衰减与 Hub 阻尼
+
+- `project()` 的反向 `calls/references/imports` 默认按 `0.85` 衰减，并按每种边的去重调用方数在 `pivot=5.0` 后施加平方根阻尼；缓存同源同边类型的缩放证据，不增加图查询。正向、归属和继承投影不变，脚本签名与索引格式不变。
+- 结构见证按 `(unit, signal, detail, field)` 保留最强贡献，避免衰减分支汇合重复计分；该签名不区分真实来源，同签名的不同成员/分支也取最大值，不同签名仍累加。`EvalContext`、批量 replay 和 IDE 导出统一校验新参数，可用 `1.0 / 0.0` 回退投影权重，结构见证修复仍保留。
+- 正式产品代码离线验收覆盖四份报告 × 四条路由，两组共 57 项必过检查通过，lexical/planned 九项指标零漂移。Python qwen4 ultra-codegen File@20 / Fn@20 / Cls@20 提升 `7.81 / 12.50 / 25.00pp`；Java qwen4 召回不降，File / Func / Class MRR 波动在设计容忍范围内。额外诊断为旧参数下 `223/224` 组命中顺序及分数一致，Java qwen4 codegen 首题因结构见证修复改变部分排序但 gold 指标不变。产物见 `outputs/replay/project-damping-2026-12-07/`，未调用外部模型。
+
+## 2026-12-07 — 分类型 MRR
+
+- 离线 viewer 自动用保存的 hits 和有效 gold 补算缺失的三种 MRR，覆盖 final、primary、query + trace、多 K 及汇总；保留已有值（包括 `null`），不重新搜索、不改写报告，数据不足时仍显示 `—`。
+- 共享评估评分和汇总新增 `file_mrr`、`function_mrr`、`class_mrr`，按原始代码元素排名分别计算首个正确文件、函数、类的倒数排名；覆盖 final、primary、query + trace answer 和多 K 前缀。没有对应函数/类 gold 时不参与该类型平均。
+- 实时、离线和对比 viewer 的单 query、整体汇总及多 K 表展示 File / Func / Cls MRR；旧 `mrr` 保留文件口径兼容，旧报告未记录的函数/类 MRR 显示 `—`。
+
+## 2026-12-07 — 评估 Viewer 总体对比
+
+- 对比模式顶部新增跨报告、跨策略的所有 query 汇总表，展示 File / Function / Class 的 P/R/F1、MRR、总 query / 有效 query / 失败数；支持展开 primary、query + trace answer 和多 K 汇总。
+- 沿用各报告保存的汇总指标与样本数，缺失值显示 `—`，不同覆盖范围不标记胜负；保留逐 query 对比与原报告详情。
+
+## 2026-12-07 — Stage C：ultra-codegen 检索简报与本地索引探针
+
+- `ultra-codegen` 解耦为独立的 `RetrievalBrief`（语义角色抽取，含 `intent_kind`、`core`/`context` 角色与明确 `targets: []` 默认规则）+ 纯标准库确定性 `GroundedProbe`（共享 `TermResolver`，分别记录 `raw_df` 与 `eligible_df`/`eligible_icf`，按有效覆盖率计算区分度，补漏 `unlisted_query_terms`，提供 `base_preview` 与带方向/置信度/完整相对路径的 1 跳图关系证据）+ 第二轮有据脚本合成；普通 `codegen` 与 `planned` 保持隔离。
+- `codesense.search.search` 新增 `enable_probe`、`probe_config`、`precomputed_brief`，支持复用相同 `RetrievalBrief` 的配对消融；独立审计字段记录 `schema="retrieval_brief:1"`、`brief_attempts`、`probe_status`/`probe_elapsed`/`probe_truncated`/`probe_error`/`probe` 及 `core_zero_hits`/`all_concepts_zero_hits`。Brief 失败回退普通 `codegen`，Probe 异常回退 Brief-only，零命中作为探测事实保留；评估 viewer 新增探针证据折叠展示。
+- 放宽 `RetrievalBrief` 对多条 `result` 相关关系的校验限制（以支持“实现某接口且在某阶段实例化”等复合查询，避免误降级），同时保留 `QueryUnderstandingResult`（`planned` 编译器）的单关系约束。
+- 在线实测验证（固定模型 `qwen3.7-plus`，`limit=20`）：
+  - **Python 16 题**（`outputs/taskflow_python/codesense-evaluation-1206-4.json`）：`ultra-codegen` 达到 File@20 `85.94%`（Primary `82.81%`）、MRR `78.49%`、Fn@5 `33.18%`、Fn@10 `45.16%`、Fn@20 `49.85%`（Primary `48.29%`）、Cls@20 `51.79%`、Cls F1 `36.70%`，0 降级、1 题补全（2 hits）、Probe 均值 `63.8ms`；较旧版 `ultra-codegen`（`1206-2`）在 Fn@20（`+10.04pp`）、Fn@10（`+11.61pp`）、File@20（`+3.65pp`）、MRR（`+2.34pp`）全面达标，且核心召回指标均超过 `lexical`。
+  - **同 Brief 配对消融**（`outputs/replay/stage-c-brief-only-1206-4.json`，复用 16 份相同 `RetrievalBrief`，关闭 Probe）：`Brief + Probe` 较 `Brief-only` 带来净收益 File@20 `+11.98pp`、MRR `+24.46pp`（9 胜 0 负）、Fn@5 `+17.04pp`、Fn@10 `+21.73pp`、Fn@20 `+13.91pp`、Cls@20 `+14.29pp`（2 胜 0 负），`primary` 与 `final` 全维度零回撤。
+  - **Java 12 题跨语言回归**（`outputs/open_swe_traces/codesense-evaluation-1206.json`）：`ultra-codegen` 达到 File@20 `80.56%`（Primary `80.56%`）、MRR `44.94%`、Fn@10/Fn@20 `57.14%`、Cls@20 `54.55%`（较同轮 `codegen` 分别高 `+4.17pp` / `+3.55pp` / `+0.00pp` / `+27.27pp`），Probe 均值 `119.1ms`；唯一降级（Case 5 复合关系校验失败）已由本轮 schema 修复覆盖。
+
+## 2026-12-06 — 单 satisfier 去重与 planned 排序统一（效果验收未通过）
+
+- 新增 `EvalContext.dedup_within_unit_terms`（默认开启），单 lexical-style satisfier 内按符号、字段与落地词选择最强贡献；复合词部分裁剪同步更新权重和明细，保持独立字段及原始命中顺序，关闭开关恢复旧行为。
+- planned 的 Cohere、全部 Narrow、脚本发射及公共搜索排序复用 Stage B 内核；显式 variable/field 目标在语义判断前截断时同样豁免软降权，显式关系 Boost 保持独立。
+- 修复结构证据与同名查询单元的冲突，按 signal 区分基础分和增量；补齐脚本发射的 combine、fields、完整词项及浮点精度，验证合并、投影和脚本执行等价性。
+- 零 LLM 固定产物回放：Python 关闭开关 32/32 零漂移；开启后 ultra-codegen File@20 / Fn@20 / Cls@20 分别提升 6.25 / 7.81 / 12.50pp，但 Fn@5 下降 1.04pp，超过 1pp 红线。Java 两条脚本路线召回稳定。
+- planned 回放：Python Fn@20 / Cls@20 提升 6.10 / 20.54pp、File@20 下降 6.77pp；Java Cls@20 / MRR 下降 9.09 / 5.69pp。按用户确认保留实现与新默认，明确效果验收未通过，不调整阈值；明细位于 `outputs/replay/within-unit-2026-12-06/`。
+
+## 2026-12-06 — Stage B 排序校准与可复现重放
+
+- 跨单元排序按落地索引词和字段去重，记录封顶后的 term_weights，覆盖复合词部分重叠；保留异词累加和原始单通道读分，coherence 不重复扣分。
+- codegen、ultra-codegen、lexical 的脚本截断、公共截断、最终排序及语义判断窗口统一口径；变量/字段默认软权重 0.5，明确请求这些类型时豁免。planned 执行器及最终排序保持隔离。
+- 批量重放、独立调试导出支持统一的排序参数校验与恢复，保留 effective_targets（含空列表）及历史报告回退。
+- 19 组固定脚本离线消融后选定 cohere 默认强度 0.20、去重开启、变量/字段权重 0.5；显式 boost 保持优先。Python codegen/ultra-codegen Function Recall 分别为 42.41%/45.76%（基线 31.99%/23.66%），MRR 为 64.72%/70.90%；Java 通过预设回撤门槛（codegen MRR -1.32 pp，其余 File/Function/Class Recall 持平）。
+- 种子互证在实验中损伤 codegen MRR，依计划回退该算法并移除临时开关。实验来源为 dirty HEAD `f8438bf`；精确复现需使用 `outputs/replay/stage-b-2026-12-06/provenance.json` 及清理前 `phase2-source.tar.gz`，仅切换 HEAD 不足以还原未提交代码。
+- 索引格式与 benchmark 不变，重新计算同口径 lexical；验证基于固定脚本和本地索引，未运行真实模型在线确认。
+
+## 2026-12-05 — Codegen 候选语义与 Target 重放契约
+
+- codegen/ultra-codegen 提示明确 boost、cohere 只调分；多概念先加权召回或合并候选，避免默认 callable 过滤、将组件主题当路径及用 `|` 拼接 glob。
+- planned/ultra-codegen 仅在 query 完全没有文件字样时剥离模型推断的 file 目标，显式调用参数保持优先；保存原始 understanding、effective_targets 与调整原因，并向 ultra-codegen 传校正副本。
+- 固定脚本批量重放及独立调试导出优先采用 effective_targets（含空列表），兼容旧报告原始 targets；新增在线、降级与离线契约回归测试。QL 内核、索引及 benchmark 不变，真实模型消融另行手工验收。
+
+## 2026-12-05 — 评估汇总区分 final 与 primary
+
+- 顶部整体效果表将 codegen、ultra-codegen 的 final / primary 指标分行展示，包含各自有效 query 数及文件、函数、类和 MRR 指标。
+- 实时、已保存报告和多报告对比共用渲染逻辑，保留动态策略发现；缺失 primary 明确标注，不复制 final 或补零，不改报告评分。
+
+## 2026-12-04 — 两阶段探索式 Benchmark Query 生成
+
+- 修正普通 gold 名称被误当作泄漏符号的问题：禁止表只保留限定名、下划线标识符和多词 CamelCase，保留领域词豁免；普通英文及裸写的单词模块名放行，文件路径继续独立检查，补齐 query/focus 回归测试。
+- sequential 模式分离知情摘要与盲写 query：前者维护事件绑定的历史及抽象调查意图，后者只接收去规格问题和搜索前合法上下文。非探索任务保留摘要，不生成 query。
+- 增加意图泄漏重写/遮蔽，以及 query 的路径、内部符号、修改方案、多问/词长与证据引用检查；首次质检违规最多重写一次，保存两阶段输入输出、重写过程及分项调用统计。
+- 搜索前文本按适配器时序处理，TaskFlow 内联后置说明及原生命令回退文本不进入 before 区块。搜索识别、事件证据缓存、切片、答案监督和清洗模块保持不变。
+- 模型请求增加可注入的指数退避重试，保留挖掘专用密钥环境变量与手动入口参数，TaskFlow 默认写独立 v3 文件。使用固定响应测试和 47 条输入裁剪检查验证机制，未调用真实模型或覆盖既有 JSONL。
+
+## 2026-12-04 — QL 检索、Codegen 修复与离线重放
+
+- 审核修正：子词贡献封顶纳入有效子词最大 ICF；cohere 支持整数跳数及零加权，拒绝非法加权系数；生成提示优先 match 并统一语言名；重放导出兼容单路线报告，补齐字段及集合字面量 kind 校验与在线契约对齐。
+
+- planned 成功或降级均保存 query understanding，与 ultra-codegen 沿用同一展示记录。
+- 新增零 LLM 固定脚本重放及原生 IDE 调试文件导出；复用 target、排序、补齐和评分，分别保存 primary/最终结果、原报告身份、诊断与索引指纹，不自动 clone 或重建索引。
+- 新增扁平 `match`、不改变候选集合的有界 `boost` 及公开 `cohere`；已知构造器支持单元素/list，脚本算子默认绑定 ctx，原显式调用保持兼容。
+- `callable`/`type` 提供聚合 kind，精确 function/class 语义保留，非法字面量提前校验；文件过滤支持 glob、目录及路径段。
+- 词项解析增加可独立关闭的下划线规范化与复合词回退，保留入口标识符边界，限制同源重复计分和子词贡献；索引格式不变，未启用 PATH 索引。
+- codegen/ultra-codegen 共用静态与运行期修复预算；仅 judge=False 的非预算错误或空 Frag 可进行最多一次运行期修复，附有界算子轨迹，失败保留产物并降级。语言提示按 adapter 声明的能力裁剪，保留 Python overrides。
+- 增加离线契约与回归测试；真实模型生成质量与完整在线 benchmark 收益仍需单独验收。
+
 ## 2026-12-03 — Claude 递归固定版本子模块快照
 
 - Claude 准备阶段不再因普通 Git 子模块拒绝项目；按目标版本 .gitmodules 地址与 gitlink pin 递归下载并导出，支持多层相对地址和同 URL/commit 的本轮下载复用。

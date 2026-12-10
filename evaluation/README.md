@@ -42,7 +42,8 @@ Java 既有各入口规则保持。历史 gold 不改写；离线验收会报告
 ## 生成语义 query
 
 在 `scripts/mine_trace_queries.py` 顶部修改参数，直接在 IDE 里运行，或执行下面的命令。
-相对路径从仓库根目录解析。生成时从环境变量 `CODESENSE_API_KEY` 读取密钥。
+相对路径从仓库根目录解析。优先从环境变量 `CODESENSE_MINING_API_KEY` 读取挖掘密钥，
+为空时沿用 `CODESENSE_API_KEY` / 未跟踪 `config.yml` 的既有读取方式。
 临时调试可设 `DRY_RUN = True`，并为当前数据源选择一个单独的输出文件保存分段 prompt。
 
 ```bash
@@ -77,14 +78,24 @@ conda run -n codesearch python scripts/mine_trace_queries.py
    Java/Python 读取均核对基线文本，编辑后的行号不直接映射到旧符号。
    已确认使用但缺少函数或类的文件批量补标，并提供已匹配的片外使用配对。
    正式样本需要至少一个在基线验证过的函数或类。
-4. 按每片首个搜索事件顺序生成 query 和摘要。没有有效答案的前序切片仍可生成摘要。
-   整批运行结束后发布正式 JSONL。异常退出时保留已有输出文件。
+4. 按首个搜索事件顺序执行两阶段生成。Stage 1 看到完整 issue 与本片搜索观察，产出带事件依据的
+   `actions/findings/open_questions` 和抽象调查意图 `goal_focus`。没有答案的前序片仅生成摘要；
+   非探索片不进入 Stage 2，但合法摘要仍可供后续片使用。
+5. Stage 2 仅收到去掉规格章节的问题描述、时间合规的前序摘要、初始探索、搜索前说明与已脱敏的
+   `goal_focus`，看不到本片搜索命令、返回、后续总结和切片摘要。意图泄漏时先重写一次，仍有
+   路径/符号则确定性遮蔽。Query 质检检查符号/路径、修改方案语态、单焦点、26 词上限和引用；
+   首次违规最多反馈重写一次，二次仍违规才跳过。
+6. 整批运行结束后原子发布正式 JSONL。TaskFlow 默认写入 `codesense-task-query-v3.jsonl`，
+   保留旧版对照文件。异常退出时保留已有输出文件，入口不包含人工 review/decisions 环节。
 
 `MAX_PRIOR_CONTEXT_CHARS` 控制前序摘要的总字符预算。`MAX_TASK_CONTEXT_CHARS` 控制新增的组内、
 搜索后 assistant 文本预算，默认合计 12000 字符；`FOLLOWUP_ASSISTANT_MESSAGES` 默认最多两条
 独立 assistant 总结，遇到下一次工具动作提前停止。两个新增区块只含 agent 文本，保留事件 ID、
 去重并排除额外工具参数、工具返回和 user/system 消息。
-完整的七区块表见[设计文档](../docs/superpowers/specs/2026-11-27-trace-event-evidence-cache-design.md#query-抽取-prompt-构造)。
+Stage 1 的七区块来源沿用[上下文设计](../docs/superpowers/specs/2026-11-27-trace-event-evidence-cache-design.md#query-抽取-prompt-构造)，
+Stage 2 的可见性矩阵见[两阶段设计](../docs/superpowers/specs/2026-12-04-two-stage-exploratory-query-mining-design.md#3-整体架构两阶段信息隔离)。
+Open-SWE 的同消息搜索前纯文本可单独进入 before 区块；TaskFlow 已将真正的前置说明拆成独立事件，
+其调用事件中的内联文字按适配器顺序仍留在搜索后。原生工具以 `text` 回退表示命令时，也不作为思考。
 摘要的所有证据必须在当前搜索之前，
 才能成为当前 query 可引用的背景。每个样本的 `provenance` 保留截止事件、实际注入的摘要和
 query 引用。逐轨迹日志包含切片级可见事件、丢弃条目数、模型调用数和跳过原因。
@@ -95,8 +106,26 @@ query 引用。逐轨迹日志包含切片级可见事件、丢弃条目数、�
 `episode_diagnostics` 和 `task_diagnostics` 分别记录每次搜索的候选、分片归属、解析状态，
 以及每片的使用事件、补标和最终生成状态；`no_task_gold` 细分无候选与无后续使用。
 `usage_evidence` 同时保存搜索与使用的调用 ID、调用位置和返回事件，`parsed_evidence` 仅保留相关配对。
-同一次调用还需要看到当前切片的后续证据来写摘要。query 是否遵循当时的语义边界，可用
-`provenance` 里的 prompt、引用和理由抽查。
+只有 Stage 1 接收本片搜索与后续观察来写摘要；Stage 2 的输入单独构造。
+query 是否遵循当时的语义边界，可用 `provenance` 里的两阶段 prompt、引用和理由抽查。
+
+顺序模式的 `CONTEXT_PROMPT_VERSION` 为 `trace-task-context-v1`，
+`SEQUENTIAL_QUERY_PROMPT_VERSION` 为 `trace-task-query-sequential-v3`。`provenance` 分别保存
+Stage 1 的 `context_prompt/context_output`、最终 `goal_focus`、脱敏重写输入输出、
+Stage 2 的 `prompt/query_output` 及首次输出、`issue_stripped_spec` 和 query 重写原因。
+顶层 `issue_statement` 仍为完整原文，`answer`、`trace_answer` 和清洗契约保持不变。
+
+符号禁止表仅保留含 `.` 的限定名、含 `_` 的标识符和多词 `CamelCase`，并保留领域词白名单。
+普通的 `request/parse/match/application/list/string` 不因来自 gold 而被禁止，避免词形变化误报。
+裸写 `configtypes/eventfilter` 等模块名单词也放行；带扩展名的文件名与路径仍独立拦截。
+
+`model_calls.query_and_context` 是 Stage 1、Stage 2 与两种重写的总调用数；
+`stage1_context/stage2_query/goal_focus_rewrite/query_rewrite` 是它的四个分项，不能再与总值相加。
+这些是逻辑模型调用数，不包含内部 HTTP 重试次数。`MAX_RETRIES`、`RETRY_BACKOFF` 控制瞬时请求
+失败的指数退避；429/500/502/503/504 与 `requests.RequestException` 最多重试三次，
+400/401/403/404 等立即失败。
+原始异常内容不打印，以免请求或凭证信息进入日志。`MIN_ISSUE_PROBLEM_CHARS` 注入裁剪辅助函数，
+即使短问题触发其原文回退，Stage 2 入口仍移除剩余规格章节。
 
 Open-SWE 的逐片模式在 `OPEN_SWE_BASELINE_DIR` 下缓存干净的基线。TaskFlow 使用
 `evaluation/projects/taskflow/`。两者都用轨迹中的 `base_commit` 校验源码。
@@ -165,11 +194,108 @@ Precision/Recall/F1，没有对应 gold 时该组指标保持 `None`。
 如果 requested route 降级为其他 route，返回的结果仍参与质量指标，并通过 actual route、
 route_fidelity 与 degraded 计数明确标识；抛异常的调用保留错误与耗时，不产生质量指标。
 
-ultra-codegen 复用 planned 的 query understanding，再用同一 codegen 生成/修复/执行链；
-不会调用完整 planned 计划，也不复用本轮其他策略已经生成的结果。understanding 失败时该条目的
-actual_route 为 codegen、route_fidelity 为 false，仍保留自身指标，不覆盖独立 codegen 条目；
-脚本路径失败后 actual_route 为 lexical。可选 `understanding` 记录包含 status、elapsed、result 和 error，
-单结果与对比 viewer 均可折叠查看；缺字段旧报告不受影响。总 elapsed 包含理解及所有失败/修复阶段。
+`ultra-codegen` 采用独立的 Stage C 两阶段合成流水线（与 `planned` 的 `QueryUnderstandingResult` 解耦）：先由 `RetrievalBriefExtractor` 抽取结构化检索简报（`schema="retrieval_brief:1"`，区分 `intent_kind`、`core`/`context` 概念与显式 `targets`，支持多条 `result` 相关关系），再在本地索引上执行纯确定性 `GroundedProbe`（汇报词项 `raw_df`/`eligible_df`/区分度、遗漏查询原词、`base_preview` 与 1 跳图关系证据），最后将原始 query、简报与探针证据输入 `codegen` 生成/修复/执行链。普通 `codegen` prompt 不变。Brief 失败时回退普通 `codegen`（`actual_route="codegen"`、`route_fidelity=false`）；Probe 异常时保留 Brief 继续 Brief-only；脚本执行失败时回退 `lexical`。可选 `understanding` 记录保存 `schema`、`status`、`elapsed`、`brief_attempts`、`result`、`error` 以及独立的 `probe_status`/`probe_elapsed`/`probe_truncated`/`probe_error`/`probe` 字段，单结果与对比 viewer 均可折叠展示，兼容缺失探针字段的旧报告。`codesense.search.search` 支持 `enable_probe`、`probe_config`、`precomputed_brief` 以复用完全相同的 `RetrievalBrief` 运行 `Brief-only` vs `Brief + Probe` 配对消融。总 `elapsed` 包含理解、探针及所有失败/修复阶段。
+
+### 分阶段 Thinking 与分层 Snippet Rerank
+
+CLI 可分别设置 `--brief-thinking`、`--codegen-thinking`、`--compiler-thinking`、
+`--judge-thinking`、`--rerank-thinking`，取值为 `auto/on/off`。默认 `auto` 不发送
+`enable_thinking` 字段；显式 `on/off` 用于支持该字段的端点。各阶段修复请求沿用所属模块设置。
+评估脚本通过顶部五个 `*_ENABLE_THINKING` 参数注入，默认全为 `None`，报告 config 与 Viewer
+meta 保留 `thinking` 字典供实验追溯。直接构造客户端时，省略参数继承 `LlmConfig`，
+显式 `enable_thinking=None` 则覆盖配置并恢复服务端默认；字符串和整数不作布尔转换。
+
+开启 `--rerank` 后，模型按 high/medium/low 分层保留候选；缺失或截断片段不作为删除依据。
+客户端先解析全部合法条目、去重，再稳定按层级排序，最后截断 Top-K；同层保留模型顺序。
+`--rerank-min-keep` / 脚本 `RERANK_MIN_KEEP` 默认 `10`，支持 `0` 关闭数量保底，
+实际底线受请求 limit 和静态候选数限制。它保证数量，不保证文件覆盖。
+静态补入项保留原始解释，不伪造 LLM relevance。
+
+`route_result.rerank` 保留 `tier_counts`、`llm_selected_count`、`topped_up_count`、
+有效 `min_keep` 及 `input_file_count` / `output_file_count` / `kept_files` / `dropped_files`；
+失败时回退静态列表并保留相同审计字段。`pre_rerank` 仍用于同次运行的质量对照。
+真实质量与延迟收益需先冻结完整候选池，拆分 prompt/排序、thinking 和数量底线做消融；
+代码与离线单测通过不代表实验目标已达到。lexical 仍跳过扩展与 rerank，独立的 judge 开关不变。
+
+### 固定脚本离线重放与 IDE 调试
+
+planned 与 ultra-codegen 的 `understanding` 都会保存；planned 后续失败降级时仍保留理解记录。
+codegen 与 ultra-codegen 支持零 LLM 重放（不重放 planned 的非受限计划脚本）：
+
+```bash
+conda run -n codesearch python scripts/replay_script.py \
+  --eval-json outputs/taskflow_python/codesense-evaluation-1203.json \
+  --query-id '<报告中的 query_id>'
+```
+
+默认输出到 `outputs/replay/<短 ID>/`，按该 query 实际存在的路线生成 `codegen_replay.py`
+和/或 `ultra_codegen_replay.py`；没有脚本型路线时明确报错，不加载索引。
+也可设置入口的 `DEFAULT_EVAL_JSON`、`DEFAULT_QUERY_ID`、`DEFAULT_OUT_DIR`；命令行优先，
+`--indexes-dir` 指定本地索引缓存，`--out-dir` 指定输出目录。生成文件包含准备区、可直接打断点的
+脚本正文和统一评分收尾，不使用 `exec(string)`；可在 IDE 或 conda 环境直接运行。
+这些原生调试文件只用于可信报告，经过导出时静态预检，但不安装会干扰 IDE 的步数追踪；
+手工编辑或运行死循环时需要自行停止。批量模式仍使用受限执行器和执行预算：
+
+```bash
+conda run -n codesearch python scripts/replay_script.py \
+  --eval-json outputs/taskflow_python/codesense-evaluation-1203.json --batch
+```
+
+重放只读本地索引，不 clone、重建或调用模型，`intent` 禁用。它复用在线 target、Top 20、排序、
+lexical backfill 与评测评分，分别记录 `primary` 和最终命中、原报告指标和差值、索引指纹。
+`original_actual_route` / `original_route_fidelity` 表示原报告身份，当前 `actual_route` 表示重放结果，
+历史失败脚本会明确标注；缺失脚本、索引或版本不匹配也会保留诊断，不冒充成功 primary。
+重放 elapsed 仅包含本地执行与收尾，不等同原在线耗时，也不能验证新 prompt 或修复模型的效果。
+
+消融可通过 `evaluation.script_replay.replay_evaluation(..., context_overrides=...)` 注入
+`normalize_identifier_affixes`、`subtoken_fallback`、`subtoken_cap`、`normalized_identifier_weight`
+及 `subtoken_weight`，不允许替换 judge 或存储依赖。前两项默认开启；比较时需要保持同一报告、
+同一索引指纹、同一组 query，并分开比较 primary、最终指标和降级率。
+
+Stage B 另外支持 `cohere_boost`、`dedup_cross_unit_terms`、`low_priority_kind_weight`，
+最终默认分别为 `0.20`、`True`、`0.5`。`export_debug_scripts(..., context_overrides=...)`
+接受同一组参数，并在独立脚本中恢复覆盖值。复现旧排序可用
+`{"cohere_boost": 0.6, "dedup_cross_unit_terms": False, "low_priority_kind_weight": 1.0}`。
+`planned` 执行器及其最终排序不应用本轮策略。明确请求 variable/field 时不降权，
+`by=` 单通道读取保持原始分数。
+
+反向依赖投影支持 `project_backward_decay=0.85`、`project_hub_fanout_pivot=5.0`。
+仅反向 `calls/references/imports` 传播分数衰减；每种边独立按满足置信度条件的去重调用方数统计 Hub，
+超过 pivot 后再乘 `1/sqrt(fanout/pivot)`，不受输出 `kind` 过滤影响。源节点自身、正向投影、归属与继承边保持原权重。
+结构证据按 `(unit, signal, detail, field)` 签名取最强路径分；不同签名仍累加，不为最终节点总分设置硬封顶。
+该签名不含源节点 ID：不同成员或独立分支具有同一签名、汇合到同一宿主时也取最大值；
+需要独立累加时应使用不同的通道/label，本期不引入全局来源标识。
+两参数通过 `EvalContext` 注入；replay/export 的 `context_overrides` 同样支持，且分别要求有限非 bool 数值
+`0 < decay <= 1`、`pivot >= 0`（`pivot=0` 禁用 Hub 阻尼）。回退投影计分可使用
+`{"project_backward_decay": 1.0, "project_hub_fanout_pivot": 0.0}`；结构见证去重契约仍保留。
+四份报告 × 四路由的固定产物离线验收、九项指标及 MRR 权衡归档在
+`outputs/replay/project-damping-2026-12-07/`。planned 使用保存的 understanding 回放，不代表新模型生成效果或在线时延。
+两组配置共 57 项必过检查通过（16 项旧参数指标、37 项默认组指标、4 项输入完整性检查）。旧参数组的 gold 指标全部零漂移；
+223/224 组命中顺序和分数严格一致，Java qwen4 codegen 首题因同源结构见证去重而改变部分排序，
+gold 指标不变，因此 `1.0 / 0.0` 不表示关闭结构见证修复。
+
+`cohere_mutual_seeds` 仅存在于 2026-12-06 消融阶段，因回撤未通过验收而移除；当前 API
+拒绝该参数。历史实验和独立脚本请按 `outputs/replay/stage-b-2026-12-06/provenance.json`
+恢复清理前源码归档；该记录来自 dirty HEAD，仅 checkout 所记 commit 不足以复现。
+
+### QL 脚本可靠性与检索辅助
+
+推荐 `match("Identifier")` 或 `match({"cache": 2.0, "buffer": 1.0})` 扁平召回；仍可使用原有
+`QueryUnit` / satisfier 构造器。已知单元素和 list 自动转为 tuple，脚本内上下文算子可省略 ctx，
+显式位置参数和 `ctx=ctx` 保持兼容。`only` / `project` 的 function/class 仍为精确 kind，
+`callable` 聚合 function/method/constructor，`type` 聚合所有类型声明。
+
+`boost(base, signal)` 只为 base 的已有候选增加有界辅助分，不召回 signal 独有节点；多个独立答案
+应使用 `|`。`cohere` 复用 lexical 的局部图加权逻辑。`only(file=...)` 支持 glob、目录前缀和
+完整路径段，且始终只过滤已有候选。私有下划线与复合词回退在查询时生效，无需重建索引；
+subtoken 受 ICF、同源去重和单 Term/字段贡献封顶约束：上限包含该组有效子词的最大 ICF，
+以相同字段、权重和 ICF 基准的 exact 原始贡献为参照，不承诺跨字段或多单元最终排序。
+`cohere(hops=2)` 表示恰好两跳，`boost=0` 关闭连贯性加权；布尔值不是合法加权系数。
+PATH 索引尚未启用。
+
+默认 `max_codegen_repairs=1` 为静态与运行期共用预算。仅在 `judge=False` 且预算未耗尽时，
+允许对非预算异常或空 Frag 进行最多一次运行期修复，携带前 20 条已执行算子轨迹；
+`judge=True` 或步数耗尽不执行运行期重试。每版脚本均重新静态校验，最终失败仍保留脚本和诊断并降级。
 
 ### 返回预算与多 K 指标
 
@@ -183,15 +309,30 @@ lexical/planned的显式较大预算不受这一脚本型 route 上限限制。
 
 两套评测入口默认`SEARCH_LIMIT=20`、`METRIC_CUTOFFS=(1,5,10,20)`；修改预算时也要调整cutoffs，
 不能超过SEARCH_LIMIT。`()`禁用多K指标。每个query/route只调用一次公开search，`metrics.at_k`
-和`query_plus_trace_answer.at_k`从最终列表前缀计算文件/函数/类Recall及文件MRR。
+和`query_plus_trace_answer.at_k`从最终列表前缀计算文件/函数/类 Recall 和各自的 MRR。
 K按原始代码元素位置计数，不是K个独立文件；同文件的多个命中仍占多个位置，不改变gold分母。
+
+`file_mrr`、`function_mrr`、`class_mrr` 分别取首个正确文件、函数、类在原始结果列表中的
+位置 `r`，单 query 得分为 `1/r`，有该类型 gold 但未命中计 `0`。函数按文件路径和函数身份匹配，
+类还要求返回元素的 `kind="class"`，与现有 Recall 口径一致；Python 保留限定名称。
+没有函数/类 gold 时，对应 MRR 为 `null`，不计入该类型的宏平均。汇总仅统计有 metrics 的 query，
+跳过或失败且没有 metrics 的 query 不参与平均。final、primary、query + trace answer 和各 K 前缀均独立评分。
+旧 `mrr` 保留为 `file_mrr` 的兼容别名；viewer 的 File / Func / Cls MRR 三列适用于实时、离线和对比模式。
+离线 viewer 加载时保留已有分数（包括 `null`），缺失的 MRR 从保存的 hits 和有效 gold 补算，
+覆盖 final、primary、query + trace answer、多 K 和整体汇总。优先沿用 `gold_files/functions/classes`；
+缺失时才按报告的测试文件选项及存在标记清洗原始答案。旧 `mrr` 可直接兼容为 File MRR。
+补算只发生在内存，不调用模型、不读取源码索引、不重新搜索、不改写 JSON；缺少 hits 或 gold 的部分仍显示 `—`。
 
 报告的`retrieval_stats`记录请求数、原始数、补齐数、最终数、不同文件数和预算使用率；
 underfilled仅表示未达到数量上限，不等同运行失败。两个脚本型 route 额外保存`primary.hits/metrics`，
 `retrieval_mode`为实际 route 或其`_with_lexical_backfill`形式；最终hit的`source`为实际脚本型 route 或`lexical_backfill`。
 `supplementation`记录是否尝试、接受数量及错误；整路降级仍用既有actual_route/route_fidelity标识，
 不冒充成功codegen的primary。汇总分别保留最终与primary分数，新字段缺失的旧报告不补零。
-viewer展示数量、多K简表和可折叠的primary结果，补齐来源不会覆盖gold/trace的颜色语义。
+viewer 顶部“本次评估整体效果”表将 codegen、ultra-codegen 各拆为 final / primary 两行，
+分别展示已记录的有效 query 数、文件/函数/类 P、Recall、F1 与三种 MRR。primary 的样本数可能小于
+final，不将两者视为相同样本集合；旧报告缺失 primary 时标为“未记录”，指标显示 `—`。
+实时页面、已保存报告及多报告对比中的原报告汇总共用此表；离线仅补算缺失 MRR，不补零或覆盖已存指标；未知 route 仍动态展示。
+数量、多 K 简表和可折叠的 primary 详情保留，补齐来源不会覆盖 gold/trace 的颜色语义。
 各K是一次最大预算结果的前缀，不等同分别请求不同K的独立搜索实验。
 
 运行前直接编辑脚本顶部的 `BENCHMARK`、`PROJECT_PATHS`、`ROUTES` 和模型参数，然后执行：
@@ -250,8 +391,41 @@ primary 与原始 runtime。兼容当前单 query 结构及旧版一个 case 包
 无法对齐 query_id 的旧报告仍可单独查看。各报告原汇总及 trace coverage 独立折叠展示，不在不同样本集之间排名。
 
 Claude 等含 runtime 的结果会在 query 下直接展示模型、input/output/total tokens、API/运行/检索/准备耗时、
-轮次和 CLI 费用估计 USD，并保留原始 runtime 折叠。只显示报告记录值，不补算 total tokens 或价格；
+轮次和 CLI 费用估计 USD，并保留原始 runtime 折叠。原始列只显示报告记录值，不补算 total tokens 或价格；
 失败 query 的已记录成本仍展示，缺失项为“—”，运行成本不作为搜索质量分数或跨口径快慢排名。
+
+统一消耗记录采用 `runtime.token_usage`（`schema_version="token-usage:1"`），包含未缓存输入、
+缓存写入、缓存读取、输出四个互斥桶。OpenAI 的输入已包含缓存，Anthropic 的 `input_tokens`
+不包含缓存，两者先按协议归一化再汇总；reasoning 属于输出，不重复累加。
+CodeSense 按 query 隔离采集 brief、understanding、codegen、repair 和 judge 的全部实际请求，
+降级前已发出的请求也计入轮次；未上报 usage 时保留已知轮次、将该 query 的总 token 标为未知。
+Claude 优先按 session 消息的去重 `message.id` 计数，无法确定时沿用 `num_turns`。
+确定未调用模型的 lexical（未启用 judge）及 CodeGraph 记录真实零消耗；旧报告缺失 runtime 不补零。
+
+单 query 以及顶部 final 汇总新增可展开的“折算 Token”：
+`uncached + 1.25 × cache_write + 0.10 × cache_read + output`。
+这是展示用处理量，非货币费用；权重不写入结果文件。展开可查看原始桶、累计总量、轮次、阶段和上报覆盖数。
+汇总 token 均值/中位数/P95 仅使用有效且完整上报的 query，轮次使用已知轮次的有效 query；
+`all_executed_sum` 包含失败 query 的已知消耗，覆盖不足时只是已知部分，不代表完整账单。
+旧 Claude 报告在缺少新字段时从原始 usage 仅在内存中补算，不覆盖已有统计或改写磁盘文件。
+记录收集为线性扫描，精确中位数/P95 复用排序实现，复杂度为 `O(N log N)`。
+
+总表的 `Tokens / Gold Hit` 分别给出每命中一个正确文件/函数的折算成本，
+分母仅统计与 token 累计相同的已完整上报 query；零命中或缺失命中数组显示 `—`。
+对比页同时展示 `Recall / 10K 唯一输入`（召回率百分点 / 万输入 token），仅在质量与成本覆盖
+同一批全部有效 query 时计算；零 LLM 显示 `N/A (0 LLM)`，不显示除零无穷大。
+历史 normalized summary 缺少命中计数时，校验原子桶累计值及 query 数一致后才在内存中补齐。
+`quality_evidence` 保留质量指标的实际数值样本数与均值，`latency_evidence` 保留计时样本数与
+逐结果范围；这些字段不包含折算权重。轮次轴按已知轮次样本数核验覆盖，质量轴按所选指标
+自身的数值样本数核验；延迟轴区分 wall/search 来源及逐结果范围，悬停显示实际秒值。
+只有 token 和轮次都完整上报且均为零，才确认路线为零 LLM。
+
+对比页及有至少两条路线、已上报成本的单报告总表下方新增原生 SVG Pareto 图。
+可切换 File/Fn/Cls@20、File/Fn MRR、File F1，以及折算 Token、新输入、LLM 轮次、平均延迟；
+默认使用 `log10(1+x)` 刻度兼容零成本，也可切换线性。虚线按成本连接同家族，
+实线标出当前坐标下的非支配前沿；悬停或键盘聚焦显示成本细分及命中成本。
+缺失所选坐标的路线不画点、不补零；query/gold/版本/预算、有效样本数或计时范围不一致时提示
+“仅供跨实验趋势参考”。家族轨迹不代表配对实验或随预算单调提升的因果证据。
 `start_evaluation_viewer(path, port=...)`、`start_comparison_viewer(reports, port=...)` 编程接口迁至
 `evaluation.viewer`，仍可预载指定文件；实时评估 SSE 保留在该包中。
 benchmark JSONL 查看入口位于 `evaluation/query_viewer.py`，不纳入综合评估 viewer 包。
@@ -285,7 +459,7 @@ elapsed/wall_elapsed 只是 search_elapsed 的兼容副本，latency_scope=cli_c
 CodeSense 现有计时字段保持原义，比较时不能忽略两种边界的差异。
 
 评分与汇总已提取到 evaluation/retrieval_metrics.py 和 retrieval_report.py，双方共用文件/函数/类指标和 MRR。
-Top K 按原生符号数计算；当前 MRR 按首个 gold 文件命中的 hit 排名计算。
+Top K 按原生符号数计算；File / Func / Cls MRR 分别按首个对应 gold 命中的原始 hit 排名计算，旧 `mrr` 仍为文件口径。
 include_test_files 沿用现役 gold 范围语义，不额外删除返回的测试 hit。
 报告兼容已有离线 viewer，不新增实时服务。
 

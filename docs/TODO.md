@@ -1,6 +1,6 @@
 # CodeSense 后续工作计划
 
-> 主体历史快照：2026-08-13；2026-11-01 增补 CodeGraph search baseline 设计入口。
+> 主体历史快照：2026-08-13；2026-11-01 增补 CodeGraph search baseline 设计入口；2026-12-04 增补多语言与单仓混编项目演进规划。
 
 > **给后续执行者：** 按任务顺序逐项实施并更新复选框；开始执行前使用 `superpowers:executing-plans` 工作流，确保每项任务都有测试与复核节点。
 
@@ -44,6 +44,17 @@ srctoolkit、标准库 QL、pytest、ruff；可选 OpenAI-compatible LLM、gensi
 该 baseline 的调试入口按用户要求采用顶部手动参数（参考 evaluation.py），再注入构造函数；
 这是入口的局部例外，不改变核心 CLI 规则，也不允许业务包读取脚本全局参数。
 下面继续保留原历史快照与长期任务，不代表本次已重新核实所有旧状态。
+
+## 2026-12-04 增量：多语言扩展与单仓混编项目兼容（C / Go / TS 等）
+
+当前 [codegen/ultra-codegen 优化设计](superpowers/specs/2026-12-04-codegen-ql-optimization-design.md)
+聚焦于提升现有 Java/Python benchmark 效果；面向未来接入 C、Go、TypeScript 等更多语言以及**单仓多语言混编项目**（如 Python+C、Go+TS）的通用演进项记录在此，待当前优化稳定或接入第三门语言时启动：
+
+- [ ] **语言无关核心 Prompt + Adapter 声明驱动**：从 `codesense/llm/codegen.py::OPERATOR_SPEC` 抽离 Java 专有示例（如 `PageRequest`、`"These lightweight Java relations"`），消除 `codesense/llm/languages.py` 中 `if "python" in names:` 式的硬编码语言分支；在 `Language` 协议上补充可选的 `relation_kinds` 与 `prompt_notes`（复用现有 `indexed_kinds` / `container_kinds`），由上层按已索引语言自动组装能力描述，保持 `ql/` 纯标准库且 `llm/` 不硬编码具体语言。
+- [ ] **单仓混编项目 Prompt 合并与守则（`len(languages) > 1`）**：多语言仓库对已索引语言的 `indexed_kinds` 和 `relation_kinds` 取并集，并按语言分段附上各自 `prompt_notes`；在 Prompt 中明确：除非 query 显式限定语言，不要随意用 `only(..., language=...)` 过滤掉其他语言的实现，查通用函数或类型时优先用跨语言聚合别名 `callable` / `type`。
+- [ ] **面向 C / Go / TS 的可扩展 `kind` 契约与静态校验白名单**：为 `type` 别名与核心类型契约表预留 `struct`、`trait`、`union`、`typedef`、`type_alias`、`namespace`、`macro` 等通用声明 kind；`validate_script` 的合法 `kind` 白名单由“核心统一契约表 ∪ 已注册 adapter 的 `indexed_kinds` ∪ 聚合别名”自动汇总，新增语言 adapter 时无需改动静态校验代码。
+- [ ] **面向全语言命名风格的词项规范化与切词**：`TermResolver` 的前缀/装饰符剥离同时覆盖 Python/C/C++ 前导/尾随 `_` 与 JS/TS 私有前缀 `#`（剥离后长度 ≥ 2 才生效）；纯标准库复合词切词器完整支持 Go/Java/TS/C 高频的连续大写缩写边界（如 `HTTPServer`、`parseHTTPResponse`，与 `codesense/text/split.py` 规则对齐）以及 `::` / `.` / `/` / `_` / `-` 作用域分隔符。
+- [ ] **路径词项（若启用 `IndexField.PATH`）由 ICF 自然降权**：不维护随语言膨胀的硬编码目录停用表（`lib`、`src`、`pkg`、`cmd`、`internal`、`include`、`index`、`__init__` 等），仅去除文件扩展名后切词，直接交给索引自带的 ICF 压低高频结构目录词权重。
 
 ## 1. 当前实现程度（2026-08-13 核对）
 

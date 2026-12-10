@@ -40,7 +40,8 @@ OUTPUT = "evaluation/claude/outputs/claude-evaluation.json"
 
 ## 源码与会话隔离
 
-- `projects/<owner>__<repo>__<full_commit>/` 仅保存 Git tracked 源码，不含 .git 和其他 baseline 索引。
+- `include_test_files=False`（默认严格生产对照）时，导出到独立的 `projects/<owner>__<repo>__<full_commit>__prod/` 目录，复用 `codesense/source/scope.py`（含项目 `.gitignore` 反向放行如 `!vendor/infogami/`）与 `codesense/lang/paths.py::is_test_source` 在物化前裁剪测试文件与默认忽略目录，确保 Claude 与 CodeSense 源码可见性严格对称；`include_test_files=True` 沿用 `<owner>__<repo>__<full_commit>/` 物理隔离，互不覆盖。
+- manifest 升级至 v3，记录 `include_test_files`、`source_scope_policy`（`codesense-default:2` / `git-tracked-all`）与 `excluded_file_counts`；`ClaudeRunner` 启动前强校验 `projects.include_test_files == runner.include_test_files`。`include_test_files=True` 继续向后兼容复用合法旧 v1/v2 快照，`include_test_files=False` 严格拒绝复用未裁剪快照。
 - 首次 clone/导出指定 commit，按 manifest 校验内容、链接及只读权限；同轮校验一次。
   缺失才下载，缓存损坏或缺 ready manifest 明确报错，不覆盖、不切换 HEAD。
 - 每次启动使用新的 CLAUDE_CONFIG_DIR 与临时目录，显式关闭自动记忆，settings.autoMemoryEnabled=false。
@@ -96,8 +97,10 @@ captured 只表示成功复制文件，不表示本次任务成功或 trace 完�
 自动记忆、文件读取边界和不同 query 的独立配置不受此开关影响。trace 文件读取与归档在搜索计时之后。
 
 route 为 `claude-search`，兼容既有 cases/evaluation/routes、answer、trace 与多 K 指标。
-结果使用相对源码路径、真实声明名、kind、inclusive 行范围与 why，顺序即 rank。
-合法零命中正常评分；失败、跳过与缺失不会变成零分。
+协议 `claude-search-v2` 要求每个 hit 提供相对源码路径、真实声明名、`kind`（`function`/`method`/`class`/`variable`/`field`/`file`）、
+1-based 起始行 `line` 与 `why`，顺序即 rank（不再强制要求 `end_line`；若历史或兼容输出携带可选 `end_line`，仅保留合法范围并记录审计告警）。
+路径越界、文件缺失或起始行越界仍作为 `protocol_error` 整题拒绝；对 `file` 命中误填 `name`、重复元素或异常可选 `end_line` 做可审计规范化，
+并在 `protocol_warnings` 与 `notes` 中如实记录。合法零命中正常评分；失败、跳过与缺失不会变成零分。
 
 每 route.runtime 保存 CLI 外层 usage/modelUsage、duration_ms、duration_api_ms、num_turns、
 CLI 成本估算、session_id、请求模型和用量是否可用；不能从模型生成的答案中读取这些统计。
