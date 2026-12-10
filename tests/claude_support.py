@@ -45,7 +45,6 @@ def envelope(hits: list[dict] | None = None) -> dict:
                     "name": "run",
                     "kind": "method",
                     "line": 2,
-                    "end_line": 2,
                     "why": "Updates the requested state.",
                 }
             ]

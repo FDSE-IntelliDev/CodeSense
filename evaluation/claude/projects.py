@@ -19,9 +19,16 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
+from codesense.lang.paths import is_test_source
+from codesense.source.models import SourcePolicy, SourceRules, SourceSpec
+from codesense.source.scope import SourceScope
+
 from .models import ClaudeError, SnapshotInfo, SnapshotSubmodule
 from .submodules import clone_submodule as _clone_submodule
 from .submodules import read_submodule_urls, resolve_module_url, transport_options
+
+SOURCE_SCOPE_POLICY_PROD = "codesense-default:2"
+SOURCE_SCOPE_POLICY_ALL = "git-tracked-all"
 
 
 def positive_timeout(value: float) -> float:
@@ -78,14 +85,26 @@ class ClaudeProjectManager:
     """Own the source identity cache, preparation locks and external ready manifests."""
 
     def __init__(
-        self, *, data_root: Path, projects_dir: Path, prepare_timeout: float, lock_timeout: float
+        self,
+        *,
+        data_root: Path,
+        projects_dir: Path,
+        prepare_timeout: float,
+        lock_timeout: float,
+        include_test_files: bool = False,
     ) -> None:
+        if not isinstance(include_test_files, bool):
+            raise ValueError("include_test_files must be a boolean")
         self.data_root = data_root.expanduser().resolve()
         self.projects_dir = contained_path(
             projects_dir, self.data_root / "projects", allow_root=True
         )
         self.prepare_timeout = positive_timeout(prepare_timeout)
         self.lock_timeout = positive_timeout(lock_timeout)
+        self.include_test_files = include_test_files
+        self.source_scope_policy = (
+            SOURCE_SCOPE_POLICY_ALL if include_test_files else SOURCE_SCOPE_POLICY_PROD
+        )
         self._cache: dict[tuple[str, str], SnapshotInfo | ClaudeError] = {}
 
     def reset_run_cache(self) -> None:
@@ -131,7 +150,9 @@ class ClaudeProjectManager:
 
     def _prepare(self, repo: str, commit: str, *, started: float) -> SnapshotInfo:
         """Serialize publication of one revision, not the entire source cache."""
-        name = f"{repo.replace('/', '__')}__{commit}"
+        base_name = f"{repo.replace('/', '__')}__{commit}"
+        # Physically isolate production-scoped snapshots from full tracked trees.
+        name = base_name if self.include_test_files else f"{base_name}__prod"
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         root = contained_path(self.projects_dir / name, self.projects_dir)
         metadata = contained_path(self.data_root / ".metadata", self.data_root)
@@ -157,11 +178,18 @@ class ClaudeProjectManager:
                 source = stage / "source"
                 source.mkdir()
                 submodules = _export_project(clone, source, commit, repo, stage, deadline)
+                if self.include_test_files:
+                    excluded_counts = {"test": 0, "default_excluded": 0}
+                else:
+                    submodules, excluded_counts = _prune_production_scope(source, submodules)
                 entries = _inventory(source)
                 body = {
-                    "schema_version": 2,
+                    "schema_version": 3,
                     "repo": repo,
                     "base_commit": commit,
+                    "include_test_files": self.include_test_files,
+                    "source_scope_policy": self.source_scope_policy,
+                    "excluded_file_counts": excluded_counts,
                     "files": entries,
                     "submodules": [asdict(module) for module in submodules],
                 }
@@ -181,6 +209,9 @@ class ClaudeProjectManager:
                     False,
                     time.monotonic() - started,
                     submodules,
+                    self.include_test_files,
+                    self.source_scope_policy,
+                    excluded_counts,
                 )
             finally:
                 _remove_staging(stage)
@@ -217,11 +248,22 @@ class ClaudeProjectManager:
             body = json.loads(encoded)
             if not isinstance(body, dict):
                 raise ValueError("snapshot manifest must be an object")
-            if body.get("schema_version") not in (1, 2) or (
+            version = body.get("schema_version")
+            allowed_versions = (1, 2, 3) if self.include_test_files else (3,)
+            if version not in allowed_versions or (
                 body.get("repo"),
                 body.get("base_commit"),
             ) != (repo, commit):
                 raise ValueError("snapshot manifest identity mismatch")
+            if version == 3:
+                if (
+                    body.get("include_test_files") is not self.include_test_files
+                    or body.get("source_scope_policy") != self.source_scope_policy
+                ):
+                    raise ValueError("snapshot manifest scope policy mismatch")
+                excluded_counts = _manifest_excluded_counts(body)
+            else:
+                excluded_counts = {"test": 0, "default_excluded": 0}
             if _inventory(root, check_readonly=True) != body["files"]:
                 raise ValueError("snapshot content differs from manifest")
             submodules = _manifest_submodules(body, root)
@@ -235,7 +277,111 @@ class ClaudeProjectManager:
             True,
             time.monotonic() - started,
             submodules,
+            self.include_test_files,
+            self.source_scope_policy,
+            excluded_counts,
         )
+
+
+def _manifest_excluded_counts(body: dict) -> dict[str, int]:
+    """Validate v3 scope exclusion counts without accepting booleans or negatives."""
+    raw = body.get("excluded_file_counts")
+    if not isinstance(raw, dict):
+        raise ValueError("invalid excluded_file_counts")
+    counts: dict[str, int] = {}
+    for key in ("test", "default_excluded"):
+        value = raw.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"invalid excluded_file_counts[{key!r}]")
+        counts[key] = value
+    return counts
+
+
+def _prune_production_scope(
+    source: Path, submodules: tuple[SnapshotSubmodule, ...]
+) -> tuple[tuple[SnapshotSubmodule, ...], dict[str, int]]:
+    """Align exported files with CodeSense's production SourceScope and test classifier."""
+    root = source.resolve()
+    scope = SourceScope(
+        root,
+        (SourceSpec("all", ("*",), SourceRules()),),
+        SourcePolicy(),
+    )
+    for module in submodules:
+        module_root = (root / module.path).resolve()
+        if module_root.is_dir() and module_root.is_relative_to(root):
+            scope.register_repository(module_root)
+
+    counts = {"test": 0, "default_excluded": 0}
+
+    def count_tree(directory: Path) -> None:
+        for current, _, files in os.walk(directory, followlinks=False):
+            current_path = Path(current)
+            for name in files:
+                rel = (current_path / name).relative_to(root).as_posix()
+                counts["test" if is_test_source(rel) else "default_excluded"] += 1
+
+    def walk(relative: str) -> None:
+        directory = root / relative if relative else root
+        decision = scope.decide_project(relative, is_dir=True) if relative else None
+        if decision is not None and not decision.traverse:
+            count_tree(directory)
+            shutil.rmtree(directory)
+            return
+        ignore = directory / ".gitignore"
+        if (decision is None or decision.included) and ignore.is_file() and not ignore.is_symlink():
+            scope.add_ignore(
+                relative,
+                ignore.read_text(encoding="utf-8", errors="replace").splitlines(),
+                origin=ignore.relative_to(root).as_posix(),
+            )
+        with os.scandir(directory) as entries:
+            children = sorted(entries, key=lambda entry: entry.name)
+        for entry in children:
+            child = f"{relative}/{entry.name}".lstrip("/")
+            if entry.is_dir(follow_symlinks=False):
+                walk(child)
+                continue
+            if is_test_source(child):
+                Path(entry.path).unlink()
+                counts["test"] += 1
+            elif not scope.decide_project(child, is_dir=False).included:
+                Path(entry.path).unlink()
+                counts["default_excluded"] += 1
+
+    walk("")
+
+    # Remove in-root symlinks whose target was pruned, while leaving escaping symlinks
+    # untouched so _inventory still rejects them as a security violation.
+    while True:
+        removed_link = False
+        for current, _, files in os.walk(root, followlinks=False):
+            current_path = Path(current)
+            for name in files:
+                link_path = current_path / name
+                if not link_path.is_symlink():
+                    continue
+                raw_target = os.readlink(link_path)
+                lexical = Path(os.path.normpath(str(link_path.parent / raw_target)))
+                if not lexical.is_relative_to(root):
+                    continue
+                try:
+                    link_path.resolve(strict=True)
+                except OSError:
+                    link_path.unlink()
+                    counts["default_excluded"] += 1
+                    removed_link = True
+        if not removed_link:
+            break
+
+    # Remove directories emptied by pruning so no empty test/vendor shells remain.
+    for current, _, _ in os.walk(root, topdown=False, followlinks=False):
+        current_path = Path(current)
+        if current_path != root and not any(current_path.iterdir()):
+            current_path.rmdir()
+
+    kept_submodules = tuple(module for module in submodules if (root / module.path).is_dir())
+    return kept_submodules, counts
 
 
 def _path_key(value: str) -> str:
@@ -244,8 +390,8 @@ def _path_key(value: str) -> str:
 
 
 def _manifest_submodules(body: dict, root: Path) -> tuple[SnapshotSubmodule, ...]:
-    """Old v1 exporters rejected gitlinks; v2 records and validates their identities."""
-    values = body["submodules"] if body["schema_version"] == 2 else []
+    """Old v1 exporters rejected gitlinks; v2+ records and validates their identities."""
+    values = body["submodules"] if body["schema_version"] >= 2 else []
     if not isinstance(values, list):
         raise ValueError("invalid submodule manifest")
     modules = []

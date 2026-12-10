@@ -18,6 +18,9 @@ def test_default_provider_model_and_budget_are_injected(tmp_path, monkeypatch):
     from evaluation.claude.runner import ClaudeRunner
 
     module = load_script()
+    # Output names are manually editable experiment settings; isolate this
+    # provider/budget test while still checking path injection.
+    monkeypatch.setattr(module, "OUTPUT", str(tmp_path / "report.json"))
     monkeypatch.setenv("CODESENSE_API_KEY", "fixture-secret")
     observed = {}
 
@@ -41,9 +44,7 @@ def test_default_provider_model_and_budget_are_injected(tmp_path, monkeypatch):
     assert observed["limit"] == 20
     assert observed["cutoffs"] == (1, 5, 10, 20)
     assert str(observed["projects"]).endswith("/evaluation/claude/projects")
-    assert str(observed["output"]).endswith(
-        "/evaluation/claude/outputs/claude-evaluation-taskflow.json"
-    )
+    assert observed["output"] == tmp_path / "report.json"
 
 
 def test_manual_values_are_forwarded_from_any_working_directory(tmp_path, monkeypatch):
@@ -91,6 +92,7 @@ def test_manual_values_are_forwarded_from_any_working_directory(tmp_path, monkey
             INCLUDE_TEST_FILES=self.include_test_files,
             SAVE_AGENT_TRACE=self.adapter.invocation.save_agent_trace,
         )
+        assert self.projects.include_test_files is self.include_test_files
         return output
 
     monkeypatch.setattr(ClaudeRunner, "run", run)

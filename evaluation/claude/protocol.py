@@ -9,7 +9,11 @@ from pathlib import Path
 
 from .models import ClaudeError, ClaudeHit, ClaudeRuntime, CommandResult
 
-PROMPT_VERSION = "claude-search-v1"
+PROMPT_VERSION = "claude-search-v2"
+VALID_KINDS = ("function", "method", "class", "variable", "field", "file")
+_VALID_KIND_SET = frozenset(VALID_KINDS)
+_REQUIRED_HIT_KEYS = frozenset({"file", "name", "kind", "line", "why"})
+_ALLOWED_HIT_KEYS = _REQUIRED_HIT_KEYS | {"end_line"}
 
 
 def validate_limit(limit: int) -> None:
@@ -29,9 +33,10 @@ def build_prompt(query: str, *, limit: int) -> str:
         "modify files, access parent directories, or consult other queries or prior sessions. "
         f"Return at most {limit} distinct code elements in descending relevance order. "
         "Return fewer when the evidence is insufficient. Each hit must use a project-relative "
-        "file path, the exact declaration name, kind (function/method/class/file), inclusive "
-        "one-based line/end_line, and a concise relevance explanation (why). "
-        "For file-only hits use an empty name. Do not invent scores, token usage or time.\n\n"
+        "file path, the exact declaration name, kind "
+        "(function/method/class/variable/field/file), one-based start line, and a concise "
+        "relevance explanation (why). For file-only hits use kind 'file' and an empty name. "
+        "Do not invent scores, token usage or time.\n\n"
         f"Query:\n{query.strip()}"
     )
 
@@ -42,9 +47,8 @@ def build_hit_schema(*, limit: int) -> dict[str, object]:
     properties = {
         "file": {"type": "string", "minLength": 1},
         "name": {"type": "string"},
-        "kind": {"type": "string", "enum": ["function", "method", "class", "file"]},
+        "kind": {"type": "string", "enum": list(VALID_KINDS)},
         "line": {"type": "integer", "minimum": 1},
-        "end_line": {"type": "integer", "minimum": 1},
         "why": {"type": "string", "minLength": 1},
     }
     return {
@@ -69,7 +73,15 @@ def build_hit_schema(*, limit: int) -> dict[str, object]:
 def parse_result(
     command: CommandResult, *, root: Path, limit: int
 ) -> tuple[tuple[ClaudeHit, ...], ClaudeRuntime]:
-    """An invalid row invalidates the query; never silently repair or drop rows."""
+    """Validate structured output and return hits + runtime, dropping warnings."""
+    hits, runtime, _ = parse_result_with_warnings(command, root=root, limit=limit)
+    return hits, runtime
+
+
+def parse_result_with_warnings(
+    command: CommandResult, *, root: Path, limit: int
+) -> tuple[tuple[ClaudeHit, ...], ClaudeRuntime, tuple[str, ...]]:
+    """Validate structured output, recording auditable non-fatal normalizations."""
     validate_limit(limit)
     runtime = None
     try:
@@ -94,8 +106,8 @@ def parse_result(
         rows = output["hits"]
         if not isinstance(rows, list) or len(rows) > limit:
             raise ValueError("hits must be an array within the requested budget")
-        hits = _hits(rows, root.resolve())
-        return hits, runtime
+        hits, warnings = _hits(rows, root.resolve())
+        return hits, runtime, warnings
     except ClaudeError as error:
         error.command, error.runtime = command, runtime
         raise
@@ -154,44 +166,84 @@ def _network_used(value: object) -> bool:
     )
 
 
-def _hits(rows: list, root: Path) -> tuple[ClaudeHit, ...]:
-    """Scan each referenced file once and retain the original element order."""
-    required = {"file", "name", "kind", "line", "end_line", "why"}
-    counts: dict[Path, int] = {}
-    seen: set[tuple] = set()
-    hits = []
-    for rank, row in enumerate(rows, 1):
-        if not isinstance(row, dict) or set(row) != required:
+def _file_line_stats(path: Path) -> tuple[int, bool]:
+    """Count lines and record trailing newline in one streaming pass."""
+    line_count = 0
+    ends_with_newline = False
+    with path.open("rb") as stream:
+        for chunk in stream:
+            line_count += 1
+            ends_with_newline = chunk.endswith(b"\n")
+    return line_count, ends_with_newline
+
+
+def _hits(rows: list, root: Path) -> tuple[tuple[ClaudeHit, ...], tuple[str, ...]]:
+    """Scan each referenced file once, keep order, and audit non-fatal normalizations."""
+    file_stats: dict[Path, tuple[int, bool]] = {}
+    seen: set[tuple[str, str, str, int]] = set()
+    hits: list[ClaudeHit] = []
+    warnings: list[str] = []
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise ValueError("hit fields do not match the schema")
+        keys = set(row)
+        if not _REQUIRED_HIT_KEYS.issubset(keys) or not keys.issubset(_ALLOWED_HIT_KEYS):
             raise ValueError("hit fields do not match the schema")
         if any(not isinstance(row[key], str) for key in ("file", "name", "kind", "why")):
             raise ValueError("hit text fields must be strings")
         kind = row["kind"]
-        if kind not in {"function", "method", "class", "file"}:
+        if kind not in _VALID_KIND_SET:
             raise ValueError("invalid hit kind")
         if not row["why"].strip() or (not row["name"].strip() and kind != "file"):
             raise ValueError("hit needs a declaration name and explanation")
-        if kind == "file" and row["name"]:
-            raise ValueError("file hits must have an empty name")
         path = Path(row["file"].replace("\\", "/"))
         if not row["file"] or path.is_absolute() or ".." in path.parts:
             raise ValueError("hit file must be project-relative")
         resolved = (root / path).resolve()
         if not resolved.is_relative_to(root) or not resolved.is_file():
             raise ValueError("hit points outside the project or to a missing file")
-        for key in ("line", "end_line"):
-            if isinstance(row[key], bool) or not isinstance(row[key], int) or row[key] < 1:
-                raise ValueError("line bounds must be positive integers")
-        if resolved not in counts:
-            with resolved.open("rb") as stream:
-                counts[resolved] = sum(1 for _ in stream)
-        if not row["line"] <= row["end_line"] <= counts[resolved]:
-            raise ValueError("line bounds exceed source file")
         relative = path.as_posix()
-        identity = (str(resolved), kind, row["name"], row["line"], row["end_line"])
+        name = row["name"]
+        if kind == "file" and name:
+            # Normalize mislabeled file hits (e.g. filename/config snippet in name) rather than
+            # invalidating the entire query, while retaining an explicit audit warning.
+            warnings.append(
+                f"hit #{index} ({relative}): cleared non-empty name {name!r} on file hit"
+            )
+            name = ""
+        line = row["line"]
+        if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+            raise ValueError("line bounds must be positive integers")
+        if resolved not in file_stats:
+            file_stats[resolved] = _file_line_stats(resolved)
+        line_count, ends_with_newline = file_stats[resolved]
+        if line > max(line_count, 1):
+            raise ValueError("line exceeds source file")
+        end_line: int | None = None
+        if "end_line" in row and row["end_line"] is not None:
+            raw_end = row["end_line"]
+            if isinstance(raw_end, bool) or not isinstance(raw_end, int) or raw_end < 1:
+                raise ValueError("line bounds must be positive integers")
+            if line <= raw_end <= max(line_count, 1):
+                end_line = raw_end
+            elif raw_end == line_count + 1 and ends_with_newline:
+                # Claude's Read tool prints a numbered empty EOF line after a trailing newline.
+                end_line = line_count
+                warnings.append(
+                    f"hit #{index} ({relative}): clamped EOF end_line {raw_end} to {line_count}"
+                )
+            else:
+                warnings.append(
+                    f"hit #{index} ({relative}): dropped invalid end_line {raw_end} "
+                    f"(start line {line}, file has {line_count} lines)"
+                )
+        identity = (str(resolved), kind, name, line)
         if identity in seen:
-            raise ValueError("duplicate code element")
+            label = name or "<file>"
+            warnings.append(
+                f"hit #{index} ({relative}): dropped duplicate element {kind} {label}:{line}"
+            )
+            continue
         seen.add(identity)
-        hits.append(
-            ClaudeHit(rank, relative, row["name"], kind, row["line"], row["end_line"], row["why"])
-        )
-    return tuple(hits)
+        hits.append(ClaudeHit(len(hits) + 1, relative, name, kind, line, end_line, row["why"]))
+    return tuple(hits), tuple(warnings)

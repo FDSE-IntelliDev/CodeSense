@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -38,7 +38,7 @@ class ClaudeHit:
     name: str
     kind: str
     line: int
-    end_line: int
+    end_line: int | None
     why: str
 
 
@@ -77,6 +77,9 @@ class SnapshotInfo:
     reused: bool
     prepare_elapsed: float
     submodules: tuple[SnapshotSubmodule, ...] = ()
+    include_test_files: bool = True
+    source_scope_policy: str = "git-tracked-all"
+    excluded_file_counts: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,7 @@ class ClaudeSearchResult:
     prompt_version: str
     prompt_sha256: str
     runtime_prepare_elapsed: float = 0.0
+    protocol_warnings: tuple[str, ...] = ()
 
     @property
     def search_elapsed(self) -> float:

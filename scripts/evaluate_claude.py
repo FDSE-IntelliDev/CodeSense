@@ -60,6 +60,7 @@ def main() -> int:
         projects_dir=root / Path(PROJECTS_DIR).expanduser(),
         prepare_timeout=PREPARE_TIMEOUT,
         lock_timeout=LOCK_TIMEOUT,
+        include_test_files=INCLUDE_TEST_FILES,
     )
     runner = ClaudeRunner(
         adapter,

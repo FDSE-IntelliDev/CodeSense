@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import platform
 import shutil
@@ -12,6 +13,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from codesense.llm.usage import normalize_anthropic_usage
 from evaluation.retrieval_metrics import (
     gold_problems,
     mapping_records,
@@ -48,6 +50,10 @@ class ClaudeRunner:
         validate_limit(limit)
         if isinstance(query_limit, bool) or not isinstance(query_limit, int) or query_limit < 0:
             raise ValueError("query_limit must be a nonnegative integer")
+        if not isinstance(include_test_files, bool):
+            raise ValueError("include_test_files must be a boolean")
+        if projects.include_test_files != include_test_files:
+            raise ValueError("projects.include_test_files must match runner include_test_files")
         if projects.data_root / ".runtime" != adapter.invocation.runtime_root:
             raise ValueError("runtime must use the dedicated baseline .runtime directory")
         self.adapter, self.projects = adapter, projects
@@ -154,6 +160,7 @@ class ClaudeRunner:
             "metric_cutoffs": list(self.metric_cutoffs),
             "query_limit": self.query_limit,
             "include_test_files": self.include_test_files,
+            "source_scope_policy": self.projects.source_scope_policy,
             "query_timeout": self.adapter.query_timeout,
             "prepare_timeout": self.projects.prepare_timeout,
             "lock_timeout": self.projects.lock_timeout,
@@ -193,6 +200,7 @@ class ClaudeRunner:
         case["evaluation"] = evaluation
         phase = "prepare"
         info = None
+        result = None
         try:
             if any(
                 not isinstance(record.get(key), str) or not record[key].strip()
@@ -229,6 +237,12 @@ class ClaudeRunner:
             )
             elapsed = result.search_elapsed
             raw_files, trace = _save_command(raw, output_dir, number, result.command)
+            notes = (
+                [result.command.stderr.decode("utf-8", errors="replace")]
+                if result.command.stderr
+                else []
+            )
+            notes.extend(result.protocol_warnings)
             evaluation["routes"][self.ROUTE] = {
                 "actual_route": self.ROUTE,
                 "route_fidelity": True,
@@ -244,6 +258,7 @@ class ClaudeRunner:
                     elapsed,
                     self.adapter.invocation.model,
                     info.prepare_elapsed + result.runtime_prepare_elapsed,
+                    command=result.command,
                 ),
                 "prompt_version": result.prompt_version,
                 "prompt_sha256": result.prompt_sha256,
@@ -253,26 +268,39 @@ class ClaudeRunner:
                     {**asdict(hit), "label": label}
                     for hit, label in zip(result.hits, labels, strict=True)
                 ],
-                "notes": [result.command.stderr.decode("utf-8", errors="replace")]
-                if result.command.stderr
-                else [],
+                "protocol_warnings": list(result.protocol_warnings),
+                "notes": notes,
             }
             return case, False
         except (OSError, ValueError) as error:
             failure = ClaudeError(
                 "input_error" if phase == "prepare" else "protocol_error",
                 f"{phase} failed: {type(error).__name__}",
+                command=result.command if result is not None else None,
+                runtime=result.runtime if result is not None else None,
             )
         except ClaudeError as error:
             failure = error
         except KeyboardInterrupt:
-            failure = ClaudeError("cancelled", f"{phase} cancelled")
+            failure = ClaudeError(
+                "cancelled",
+                f"{phase} cancelled",
+                command=result.command if result is not None else None,
+                runtime=result.runtime if result is not None else None,
+            )
         elapsed = failure.command.elapsed if phase == "search" and failure.command else None
-        raw_files, trace = (
-            _save_command(raw, output_dir, number, failure.command)
-            if failure.command
-            else ({}, _trace_metadata(None, {}))
-        )
+        try:
+            raw_files, trace = (
+                _save_command(raw, output_dir, number, failure.command)
+                if failure.command
+                else ({}, _trace_metadata(None, {}))
+            )
+        except (OSError, ValueError) as error:
+            # A persistent artifact failure must not discard the in-memory bill.
+            raw_files, trace = {}, _trace_metadata(failure.command, {})
+            trace.update(
+                status="unavailable", error=f"cannot archive command: {type(error).__name__}"
+            )
         evaluation["routes"][self.ROUTE] = {
             "error": str(failure),
             "error_kind": failure.kind,
@@ -290,13 +318,19 @@ class ClaudeRunner:
                 elapsed,
                 self.adapter.invocation.model,
                 info.prepare_elapsed if info else None,
+                command=failure.command,
             ),
         }
         return case, failure.kind == "cancelled"
 
 
 def _runtime(
-    value: ClaudeRuntime | None, elapsed: float | None, model: str, prepare: float | None
+    value: ClaudeRuntime | None,
+    elapsed: float | None,
+    model: str,
+    prepare: float | None,
+    *,
+    command: CommandResult | None = None,
 ) -> dict:
     """Runtime telemetry is independent of the model-generated structured answer."""
     result = (
@@ -317,11 +351,42 @@ def _runtime(
     result.update(
         model_requested=model,
         model_verified=bool(value and value.model_usage),
-        usage_available=bool(value and value.usage is not None),
         search_elapsed_ms=elapsed * 1000 if elapsed is not None else None,
         prepare_elapsed_ms=prepare * 1000 if prepare is not None else None,
     )
+    calls = _count_session_api_calls(command)
+    if calls is None and value is not None:
+        calls = value.num_turns
+    token_usage = (
+        normalize_anthropic_usage(value.usage if value else None, calls=calls)
+        if value is not None or calls is not None
+        else None
+    )
+    # Raw envelope presence alone does not prove that its required buckets exist.
+    result["usage_available"] = bool(token_usage and token_usage.usage_available)
+    result["token_usage"] = token_usage.to_dict() if token_usage is not None else None
     return result
+
+
+def _count_session_api_calls(command: CommandResult | None) -> int | None:
+    """Count unique API message IDs once; partial/malformed traces are unknown."""
+    if not command or not command.agent_trace or command.agent_trace.transcript is None:
+        return None
+    found = set()
+    try:
+        for line in io.BytesIO(command.agent_trace.transcript):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            message = row.get("message") if isinstance(row, dict) else None
+            if isinstance(message, dict) and isinstance(message.get("usage"), dict):
+                identity = message.get("id")
+                if not isinstance(identity, str) or not identity:
+                    return None
+                found.add(identity)
+    except (ValueError, UnicodeError, TypeError):
+        return None
+    return len(found) if found else None
 
 
 def _trace_metadata(command: CommandResult | None, references: dict) -> dict:

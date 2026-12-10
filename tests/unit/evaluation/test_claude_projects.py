@@ -10,7 +10,7 @@ import pytest
 from tests.claude_support import git_seed
 
 
-def setup_manager(tmp_path, monkeypatch):
+def setup_manager(tmp_path, monkeypatch, *, include_test_files=True):
     from evaluation.claude import projects
 
     seed = tmp_path / "seed"
@@ -29,7 +29,11 @@ def setup_manager(tmp_path, monkeypatch):
     monkeypatch.setattr(projects, "_clone", clone)
     data = tmp_path / "claude"
     manager = projects.ClaudeProjectManager(
-        data_root=data, projects_dir=data / "projects", prepare_timeout=10, lock_timeout=1
+        data_root=data,
+        projects_dir=data / "projects",
+        prepare_timeout=10,
+        lock_timeout=1,
+        include_test_files=include_test_files,
     )
     return manager, first, second, calls
 
@@ -111,7 +115,7 @@ def test_recursive_modules_export_pinned_source_and_reuse(tmp_path, monkeypatch,
         assert (info.root / "vendor/dep/nested/leaf/src/A.java").is_file()
     assert downloads == list(remotes)
     manifest = manager.data_root / ".metadata" / f"example__demo__{commit}.json"
-    assert json.loads(manifest.read_text())["schema_version"] == 2
+    assert json.loads(manifest.read_text())["schema_version"] == 3
     manager.reset_run_cache()
     assert manager.prepare("example/demo", commit).submodules == info.submodules
     assert downloads == list(remotes)
@@ -270,6 +274,7 @@ def test_download_once_reuse_across_queries_and_runs(tmp_path, monkeypatch):
         projects_dir=manager.projects_dir,
         prepare_timeout=10,
         lock_timeout=1,
+        include_test_files=True,
     )
     assert fresh.prepare("example/demo", first).reused
     assert calls == ["example/demo"]
@@ -459,3 +464,113 @@ def test_half_published_snapshot_remains_invalid_without_overwrite(tmp_path, mon
         manager.prepare("example/demo", first)
     assert error.value.kind == "snapshot_mismatch"
     assert len(calls) == 1
+
+
+def test_production_scope_excludes_tests_and_default_ignored_while_reopening_gitignore_vendor(
+    tmp_path, monkeypatch
+):
+    from evaluation.claude import projects
+    from evaluation.claude.models import ClaudeError
+    from evaluation.claude.projects import (
+        SOURCE_SCOPE_POLICY_ALL,
+        SOURCE_SCOPE_POLICY_PROD,
+        ClaudeProjectManager,
+    )
+
+    prod_manager, _, _, _ = setup_manager(tmp_path, monkeypatch, include_test_files=False)
+    seed = tmp_path / "seed"
+    (seed / "src/app.py").write_text("def run():\n    return 1\n")
+    (seed / "src/test_helper.py").write_text("def test_x():\n    assert True\n")
+    (seed / "tests").mkdir()
+    (seed / "tests/test_app.py").write_text("def test_run():\n    assert True\n")
+    (seed / "vendor/third_party").mkdir(parents=True)
+    (seed / "vendor/third_party/x.py").write_text("X = 1\n")
+    (seed / "docs").mkdir()
+    # In-root symlink to a pruned test file should be cleaned up without breaking export.
+    (seed / "docs/link_to_test.py").symlink_to("../tests/test_app.py")
+    (seed / ".gitignore").write_text("!vendor/infogami/\n")
+    git(seed, "add", ".")
+    git(seed, "commit", "-qm", "prod fixture")
+
+    infogami = tmp_path / "infogami"
+    infogami.mkdir()
+    git(infogami, "init", "-q")
+    (infogami / "core.py").write_text("def core():\n    return 2\n")
+    (infogami / "tests").mkdir()
+    (infogami / "tests/test_core.py").write_text("def test_core():\n    assert True\n")
+    git(infogami, "add", ".")
+    git(infogami, "commit", "-qm", "infogami")
+    infogami_pin = git(infogami, "rev-parse", "HEAD")
+
+    excluded_mod = tmp_path / "excluded_mod"
+    excluded_mod.mkdir()
+    git(excluded_mod, "init", "-q")
+    (excluded_mod / "lib.py").write_text("LIB = 1\n")
+    git(excluded_mod, "add", ".")
+    git(excluded_mod, "commit", "-qm", "excluded_mod")
+    excluded_pin = git(excluded_mod, "rev-parse", "HEAD")
+
+    remotes = {
+        "https://github.com/example/infogami.git": infogami,
+        "https://github.com/example/excluded_mod.git": excluded_mod,
+    }
+    add_module(seed, "vendor/infogami", "../infogami.git", infogami_pin)
+    commit = add_module(seed, "vendor/excluded_mod", "../excluded_mod.git", excluded_pin)
+
+    def clone_sub(url, destination, timeout):
+        subprocess.run(
+            ["git", "clone", "--no-checkout", str(remotes[url]), str(destination)],
+            check=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+
+    monkeypatch.setattr(projects, "_clone_submodule", clone_sub)
+
+    prod = prod_manager.prepare("example/demo", commit)
+    assert prod.root.name == f"example__demo__{commit}__prod"
+    assert prod.include_test_files is False
+    assert prod.source_scope_policy == SOURCE_SCOPE_POLICY_PROD
+    assert (prod.root / "src/app.py").is_file()
+    assert (prod.root / "vendor/infogami/core.py").is_file()
+    assert not (prod.root / "tests").exists()
+    assert not (prod.root / "src/test_helper.py").exists()
+    assert not (prod.root / "vendor/third_party").exists()
+    assert not (prod.root / "vendor/excluded_mod").exists()
+    assert not (prod.root / "vendor/infogami/tests").exists()
+    assert not (prod.root / "docs/link_to_test.py").exists()
+    assert [m.path for m in prod.submodules] == ["vendor/infogami"]
+    assert prod.excluded_file_counts["test"] >= 3
+    assert prod.excluded_file_counts["default_excluded"] >= 2
+
+    # Fresh manager reuses verified __prod snapshot without re-cloning.
+    prod_manager.reset_run_cache()
+    reused = prod_manager.prepare("example/demo", commit)
+    assert reused.reused and reused.root == prod.root
+    assert reused.excluded_file_counts == prod.excluded_file_counts
+
+    # Full-tracked manager uses separate directory and preserves all files.
+    all_manager = ClaudeProjectManager(
+        data_root=prod_manager.data_root,
+        projects_dir=prod_manager.projects_dir,
+        prepare_timeout=10,
+        lock_timeout=1,
+        include_test_files=True,
+    )
+    full = all_manager.prepare("example/demo", commit)
+    assert full.root.name == f"example__demo__{commit}"
+    assert full.root != prod.root
+    assert full.source_scope_policy == SOURCE_SCOPE_POLICY_ALL
+    assert (full.root / "tests/test_app.py").is_file()
+    assert (full.root / "vendor/third_party/x.py").is_file()
+    assert (full.root / "vendor/excluded_mod/lib.py").is_file()
+
+    # Tampered __prod manifest (legacy v2 or mismatched include_test_files) is rejected.
+    manifest = prod_manager.data_root / ".metadata" / f"{prod.root.name}.json"
+    body = json.loads(manifest.read_text())
+    body["include_test_files"] = True
+    manifest.write_text(json.dumps(body))
+    prod_manager.reset_run_cache()
+    with pytest.raises(ClaudeError) as mismatch:
+        prod_manager.prepare("example/demo", commit)
+    assert mismatch.value.kind == "snapshot_mismatch"

@@ -9,6 +9,62 @@ import pytest
 from tests.claude_support import git_seed, make_cli
 
 
+def test_claude_runner_writes_normalized_token_usage_and_session_call_count():
+    from evaluation.claude.models import AgentTrace, ClaudeRuntime, CommandResult
+    from evaluation.claude.runner import _runtime
+
+    usage = {
+        "input_tokens": 120,
+        "cache_creation_input_tokens": 25750,
+        "cache_read_input_tokens": 322722,
+        "output_tokens": 4508,
+    }
+    transcript = b"\n".join(
+        json.dumps(value).encode()
+        for value in [
+            {"type": "assistant", "message": {"id": "m1", "usage": usage}},
+            {"type": "assistant", "message": {"id": "m1", "usage": usage}},
+            {"type": "assistant", "message": {"id": "m2", "usage": usage}},
+            {"type": "user", "message": {"id": "ignored"}},
+        ]
+    )
+    command = CommandResult((), 0, b"", b"", 1.0, AgentTrace("s", "complete", transcript))
+    value = ClaudeRuntime(usage, None, 1000, 900, 8, None, "s", "success", False)
+    result = _runtime(value, 1.0, "model", 0.5, command=command)
+    assert result["usage"] == usage and result["num_turns"] == 8
+    assert result["token_usage"]["llm_calls"] == 2
+    assert result["token_usage"]["unique_input_tokens"] == 25870
+    assert result["token_usage"]["total_tokens"] == 353100
+    assert _runtime(value, 1.0, "model", None)["token_usage"]["llm_calls"] == 8
+    assert _runtime(None, None, "model", None)["token_usage"] is None
+
+
+def test_claude_failure_without_result_retains_known_session_request_count():
+    from evaluation.claude.models import AgentTrace, CommandResult
+    from evaluation.claude.runner import _runtime
+
+    transcript = b'{"message":{"id":"paid-request","usage":{"input_tokens":10}}}\n'
+    command = CommandResult((), -9, b"", b"", 1.0, AgentTrace("s", "complete", transcript))
+    result = _runtime(None, 1.0, "model", None, command=command)
+    assert result["token_usage"]["llm_calls"] == 1
+    assert result["token_usage"]["usage_available"] is False
+    assert result["token_usage"]["total_tokens"] is None
+
+
+@pytest.mark.parametrize(
+    "usage,available",
+    [({}, False), ({"input_tokens": 10}, False), ({"input_tokens": 0, "output_tokens": 0}, True)],
+)
+def test_claude_runtime_availability_agrees_with_normalized_usage(usage, available):
+    from evaluation.claude.models import ClaudeRuntime
+    from evaluation.claude.runner import _runtime
+
+    value = ClaudeRuntime(usage, None, None, None, 1, None, "s", "success", False)
+    result = _runtime(value, 1.0, "model", None)
+    assert result["usage"] == usage
+    assert result["usage_available"] is result["token_usage"]["usage_available"] is available
+
+
 def setup_runner(tmp_path, monkeypatch, queries=("run", "empty", "error", "badjson")):
     from evaluation.claude import projects
     from evaluation.claude.adapter import ClaudeAdapter
@@ -84,6 +140,27 @@ def test_success_empty_failure_and_runtime_share_report_contract(tmp_path, monke
     assert len(read_evaluation_report(output)["records"]) == 4
     assert "test-secret" not in output.read_text()
     assert (output.parent / routes[0]["raw"]["stdout"]).is_file()
+
+
+@pytest.mark.parametrize("failure", ["score", "save"])
+def test_claude_post_search_failures_keep_runtime(tmp_path, monkeypatch, failure):
+    import evaluation.claude.runner as module
+
+    runner, benchmark, output, _ = setup_runner(tmp_path, monkeypatch, ("run",))
+
+    def fail(*args, **kwargs):
+        raise ValueError("post search failed")
+
+    if failure == "score":
+        monkeypatch.setattr(module, "score_query", fail)
+    else:
+        monkeypatch.setattr(module, "_save_command", fail)
+    report = json.loads(runner.run(benchmark, output).read_text())
+    row = report["cases"][0]["evaluation"]["routes"]["claude-search"]
+    assert "error" in row
+    assert row["runtime"]["token_usage"]["usage_available"] is True
+    assert row["runtime"]["token_usage"]["total_tokens"] == 52  # 30 input + 10 cached + 12 output.
+    assert row["runtime"]["token_usage"]["llm_calls"] > 0
 
 
 def test_repeated_runs_publish_separate_raw_generations(tmp_path, monkeypatch):
@@ -207,3 +284,57 @@ def test_cancel_during_preparation_retains_the_current_case(tmp_path, monkeypatc
     assert route["phase"] == "prepare"
     assert route["search_elapsed"] is None
     assert "metrics" not in route
+
+
+def test_protocol_warnings_are_preserved_without_failing_the_query(tmp_path, monkeypatch):
+    runner, benchmark, output, _ = setup_runner(tmp_path, monkeypatch, ("duplicate",))
+    cli = Path(runner.adapter.invocation.executable)
+    cli.write_text(
+        cli.read_text().replace(
+            'if query == "empty":\n    payload["structured_output"]["hits"] = []',
+            'if query == "empty":\n'
+            '    payload["structured_output"]["hits"] = []\n'
+            'if query == "duplicate":\n'
+            '    payload["structured_output"]["hits"] *= 2',
+        )
+    )
+    report = json.loads(runner.run(benchmark, output).read_text())
+    route = report["cases"][0]["evaluation"]["routes"]["claude-search"]
+    assert route["metrics"]["function_recall"] == 1
+    assert len(route["hits"]) == 1
+    assert route["protocol_warnings"]
+    assert any("duplicate" in warning for warning in route["protocol_warnings"])
+    assert any("duplicate" in note for note in route["notes"])
+
+
+def test_runner_rejects_mismatched_project_manager_test_scope_and_records_policy(
+    tmp_path, monkeypatch
+):
+    from evaluation.claude.projects import (
+        SOURCE_SCOPE_POLICY_PROD,
+        ClaudeProjectManager,
+    )
+    from evaluation.claude.runner import ClaudeRunner
+
+    runner, benchmark, output, _ = setup_runner(tmp_path, monkeypatch, ("run",))
+    report = json.loads(runner.run(benchmark, output).read_text())
+    assert report["config"]["source_scope_policy"] == SOURCE_SCOPE_POLICY_PROD
+    assert report["snapshots"][0]["source_scope_policy"] == SOURCE_SCOPE_POLICY_PROD
+    assert report["snapshots"][0]["include_test_files"] is False
+    assert set(report["snapshots"][0]["excluded_file_counts"]) == {"test", "default_excluded"}
+
+    mismatched_projects = ClaudeProjectManager(
+        data_root=runner.projects.data_root,
+        projects_dir=runner.projects.projects_dir,
+        prepare_timeout=10,
+        lock_timeout=1,
+        include_test_files=True,
+    )
+    with pytest.raises(ValueError, match="include_test_files"):
+        ClaudeRunner(
+            runner.adapter,
+            mismatched_projects,
+            limit=20,
+            query_limit=0,
+            include_test_files=False,
+        )

@@ -14,7 +14,7 @@ from pathlib import Path
 from .invocation import ClaudeInvocation, InvocationSpec
 from .models import AgentTrace, ClaudeError, ClaudeSearchResult, CommandResult
 from .projects import positive_timeout
-from .protocol import PROMPT_VERSION, build_hit_schema, build_prompt, parse_result
+from .protocol import PROMPT_VERSION, build_hit_schema, build_prompt, parse_result_with_warnings
 
 
 class ClaudeAdapter:
@@ -72,7 +72,7 @@ class ClaudeAdapter:
                     error.command = replace(error.command, agent_trace=_capture_trace(spec))
                 raise
             command = replace(command, agent_trace=_capture_trace(spec))
-        hits, runtime = parse_result(command, root=root, limit=limit)
+        hits, runtime, warnings = parse_result_with_warnings(command, root=root, limit=limit)
         return ClaudeSearchResult(
             query.strip(),
             hits,
@@ -81,6 +81,7 @@ class ClaudeAdapter:
             PROMPT_VERSION,
             hashlib.sha256(prompt.encode()).hexdigest(),
             prepare_elapsed,
+            warnings,
         )
 
 
