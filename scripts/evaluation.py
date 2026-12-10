@@ -22,14 +22,14 @@ from codesense.search import CODEGEN_ROUTES, DEFAULT_RERANK_MIN_KEEP
 # not come from a CLI, matching the other manual debugging scripts.
 _ROOT = Path(__file__).resolve().parents[1]
 # BENCHMARK = str(_ROOT / "outputs/taskflow_python/codesense-task-query-1204.jsonl")
-BENCHMARK = str(_ROOT / "outputs/taskflow_python/codesense-task-query.jsonl")
+BENCHMARK = str(_ROOT / "outputs/open_swe_traces/codesense-task-query.jsonl")
 PROJECTS_DIR = str(_ROOT / "evaluation/projects")
 INDEXES_DIR = f"{PROJECTS_DIR}/.indexes"
 # Keep the completed first-pass report intact when retrying checkout failures.
 # OUTPUT = str(
 #     _ROOT / "outputs/taskflow_python/codesense-evaluation-qwen37-1209-no_thinking-rerank-2.json"
 # )
-OUTPUT = str(_ROOT / "outputs/taskflow_python/codesense-evaluation-1203-2.json")
+OUTPUT = str(_ROOT / "outputs/open_swe_traces/codesense-evaluation-qwen37-1209-no_rerank.json")
 
 # This mapping wins over PROJECTS_DIR. Use it for repositories already present
 # elsewhere on the machine; missing entries are cloned automatically.
@@ -50,7 +50,7 @@ BRIEF_ENABLE_THINKING: bool | None = None  # ultra-codegen 简报（含修复）
 CODEGEN_ENABLE_THINKING: bool | None = None  # 脚本生成与修复
 COMPILER_ENABLE_THINKING: bool | None = None  # planned 理解与修复
 JUDGE_ENABLE_THINKING: bool | None = None  # 可选 intent 裁判
-RERANK_ENABLE_THINKING: bool | None = None  # 代码片段重排
+RERANK_ENABLE_THINKING: bool | None = False  # 代码片段重排
 METRIC_CUTOFFS = (1, 5, 10, 20)  # 多 K 召回与 MRR 截断窗口（需 <= SEARCH_LIMIT）
 QUERY_LIMIT = 0  # 评估题数上限，0 表示跑完当前 benchmark 全部样本
 # Optional benchmark slicing. ``RUN_ONLY`` takes precedence when both modes

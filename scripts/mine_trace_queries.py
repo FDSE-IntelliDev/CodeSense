@@ -27,13 +27,13 @@ OPEN_SWE_BASELINE_DIR = "evaluation/projects/open_swe_mining"
 # TaskFlow reads the joined JSONL produced by prepare_taskflow_traces.py.
 TASKFLOW_INPUT = "outputs/taskflow_python/trace-cases.jsonl"
 TASKFLOW_MAX_ISSUES = 12
-TASKFLOW_OUTPUT = "outputs/taskflow_python/codesense-task-query.jsonl"
+TASKFLOW_OUTPUT = "outputs/taskflow_python/codesense-task-query-1204.jsonl"
 
 # Prefers CODESENSE_MINING_API_KEY, falling back to CODESENSE_API_KEY / config.yml.
 API_KEY_ENV = "CODESENSE_MINING_API_KEY"
 # BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-MODEL = "qwen3.7-plus"
+BASE_URL = "https://api.poixe.com/v1"
+MODEL = "gemini-4-hydrogen"
 TIMEOUT = 300.0
 MAX_RETRIES = 3
 RETRY_BACKOFF = 1.0

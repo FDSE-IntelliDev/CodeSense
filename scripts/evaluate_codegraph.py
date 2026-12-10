@@ -7,10 +7,11 @@ from pathlib import Path
 
 # Edit only this block for a run; relative data paths are repository-relative.
 BENCHMARK = "outputs/open_swe_traces/codesense-task-query.jsonl"
+BENCHMARK = "outputs/taskflow_python/codesense-task-query-1204.jsonl"
 CODEGRAPH_BIN = "codegraph"
 CODEGRAPH_VERSION = "1.6.2"
 PROJECTS_DIR = "evaluation/projects"
-OUTPUT = "evaluation/codegraph/outputs/codegraph-evaluation.json"
+OUTPUT = "evaluation/codegraph/outputs/codegraph-evaluation-taskflow.json"
 QUERY_TIMEOUT = 60.0
 INDEX_TIMEOUT = 1800.0
 SEARCH_LIMIT = 20
