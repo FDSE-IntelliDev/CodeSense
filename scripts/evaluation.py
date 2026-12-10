@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 import threading
@@ -13,17 +14,21 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from codesense import Project
-from codesense.llm import LlmConfig
+from codesense.llm import LlmConfig, validate_enable_thinking
 from codesense.llm.codegen import CODEGEN_CANDIDATE_LIMIT
-from codesense.search import CODEGEN_ROUTES
+from codesense.search import CODEGEN_ROUTES, DEFAULT_RERANK_MIN_KEEP
 
 # Edit these values before running the evaluation. Parameters intentionally do
 # not come from a CLI, matching the other manual debugging scripts.
 _ROOT = Path(__file__).resolve().parents[1]
+# BENCHMARK = str(_ROOT / "outputs/taskflow_python/codesense-task-query-1204.jsonl")
 BENCHMARK = str(_ROOT / "outputs/taskflow_python/codesense-task-query.jsonl")
 PROJECTS_DIR = str(_ROOT / "evaluation/projects")
 INDEXES_DIR = f"{PROJECTS_DIR}/.indexes"
 # Keep the completed first-pass report intact when retrying checkout failures.
+# OUTPUT = str(
+#     _ROOT / "outputs/taskflow_python/codesense-evaluation-qwen37-1209-no_thinking-rerank-2.json"
+# )
 OUTPUT = str(_ROOT / "outputs/taskflow_python/codesense-evaluation-1203-2.json")
 
 # This mapping wins over PROJECTS_DIR. Use it for repositories already present
@@ -33,9 +38,21 @@ PROJECT_PATHS: dict[str, str] = {}
 ROUTES = ("lexical", "planned", "codegen", "ultra-codegen")
 # ROUTES = ("lexical", "planned")
 # ROUTES = ["codegen"]
-SEARCH_LIMIT = 20
-METRIC_CUTOFFS = (1, 5, 10, 20)
-QUERY_LIMIT = 0
+SEARCH_LIMIT = 20  # 最终返回给用户与参与评分的 Top-K 上限（不再锁死 20）
+# 扩展池相对 Top-K 的余量；脚本收口与 Rerank 输入上限统一为 limit + pool_margin
+CANDIDATE_POOL_MARGIN = 15
+ENABLE_CANDIDATE_EXPANSION = True  # Stage 1 零 LLM 结构扩展开关（宿主类 Roll-up + 主文件聚簇）
+RERANK = False  # Stage 2B 可选 LLM 代码片段重排开关；默认关闭走 Stage 2A 受保护静态重排
+# 数量保底，不保证文件覆盖；0 关闭。可独立扫描 0/5/10/20。
+RERANK_MIN_KEEP = DEFAULT_RERANK_MIN_KEEP
+# None 不发送字段，沿用服务端默认；True/False 显式开/关，各阶段独立消融。
+BRIEF_ENABLE_THINKING: bool | None = None  # ultra-codegen 简报（含修复）
+CODEGEN_ENABLE_THINKING: bool | None = None  # 脚本生成与修复
+COMPILER_ENABLE_THINKING: bool | None = None  # planned 理解与修复
+JUDGE_ENABLE_THINKING: bool | None = None  # 可选 intent 裁判
+RERANK_ENABLE_THINKING: bool | None = None  # 代码片段重排
+METRIC_CUTOFFS = (1, 5, 10, 20)  # 多 K 召回与 MRR 截断窗口（需 <= SEARCH_LIMIT）
+QUERY_LIMIT = 0  # 评估题数上限，0 表示跑完当前 benchmark 全部样本
 # Optional benchmark slicing. ``RUN_ONLY`` takes precedence when both modes
 # are enabled; identifiers are matched against each record's ``query_id``.
 RUN_ONLY = False
@@ -181,9 +198,22 @@ class _Viewer(Protocol):
 
 def main() -> int:
     """Load the benchmark, prepare repositories, search, score, and save."""
+    if (
+        isinstance(RERANK_MIN_KEEP, bool)
+        or not isinstance(RERANK_MIN_KEEP, int)
+        or RERANK_MIN_KEEP < 0
+    ):
+        raise ValueError("RERANK_MIN_KEEP must be a non-negative integer")
+    if isinstance(SEARCH_LIMIT, bool) or not isinstance(SEARCH_LIMIT, int) or SEARCH_LIMIT < 0:
+        raise ValueError("SEARCH_LIMIT must be a non-negative integer")
+    if (
+        isinstance(CANDIDATE_POOL_MARGIN, bool)
+        or not isinstance(CANDIDATE_POOL_MARGIN, int)
+        or CANDIDATE_POOL_MARGIN < 0
+    ):
+        raise ValueError("CANDIDATE_POOL_MARGIN must be a non-negative integer")
     cutoffs = normalise_metric_cutoffs(METRIC_CUTOFFS, limit=SEARCH_LIMIT)
-    if any(route in CODEGEN_ROUTES for route in ROUTES) and SEARCH_LIMIT > CODEGEN_CANDIDATE_LIMIT:
-        raise ValueError(f"codegen SEARCH_LIMIT must not exceed {CODEGEN_CANDIDATE_LIMIT}")
+    pool_limit = max(CODEGEN_CANDIDATE_LIMIT, SEARCH_LIMIT + CANDIDATE_POOL_MARGIN)
     records = _read_jsonl(Path(BENCHMARK).expanduser())
     selection = {
         "run_only": RUN_ONLY,
@@ -200,13 +230,19 @@ def main() -> int:
     )
     language_requirements = required_languages_by_key(records)
     llm = _llm()
+    thinking = _thinking_settings()
     viewer = _start_viewer(
         {
             "benchmark": str(Path(BENCHMARK).expanduser()),
             "routes": list(ROUTES),
             "search_limit": SEARCH_LIMIT,
             "metric_cutoffs": list(cutoffs),
-            "codegen_candidate_limit": CODEGEN_CANDIDATE_LIMIT,
+            "codegen_candidate_limit": pool_limit,
+            "candidate_pool_margin": CANDIDATE_POOL_MARGIN,
+            "enable_candidate_expansion": ENABLE_CANDIDATE_EXPANSION,
+            "rerank": RERANK,
+            "rerank_min_keep": RERANK_MIN_KEEP,
+            "thinking": thinking,
             "query_limit": QUERY_LIMIT,
             "include_test_files": INCLUDE_TEST_FILES,
             "selection": selection,
@@ -259,6 +295,10 @@ def main() -> int:
                     include_test_files=INCLUDE_TEST_FILES,
                     root=project_roots.get(key),
                     metric_cutoffs=cutoffs,
+                    pool_margin=CANDIDATE_POOL_MARGIN,
+                    enable_candidate_expansion=ENABLE_CANDIDATE_EXPANSION,
+                    rerank=RERANK,
+                    rerank_min_keep=RERANK_MIN_KEEP,
                 )
             else:
                 evaluation = _failed_query(
@@ -296,7 +336,12 @@ def main() -> int:
                 "routes": list(ROUTES),
                 "search_limit": SEARCH_LIMIT,
                 "metric_cutoffs": list(cutoffs),
-                "codegen_candidate_limit": CODEGEN_CANDIDATE_LIMIT,
+                "codegen_candidate_limit": pool_limit,
+                "candidate_pool_margin": CANDIDATE_POOL_MARGIN,
+                "enable_candidate_expansion": ENABLE_CANDIDATE_EXPANSION,
+                "rerank": RERANK,
+                "rerank_min_keep": RERANK_MIN_KEEP,
+                "thinking": thinking,
                 "query_limit": QUERY_LIMIT,
                 "selection": selection,
                 "include_test_files": INCLUDE_TEST_FILES,
@@ -405,11 +450,16 @@ def _open_project(
     index_dir = indexes_dir / name
     if (index_dir / "meta.json").is_file():
         project = Project.open(index_dir, llm=llm)
+        from codesense.index import FORMAT_VERSION
+
+        version_matches = (
+            getattr(project.index.meta, "format_version", FORMAT_VERSION) == FORMAT_VERSION
+        )
         commit_matches = not base_commit or project.index.meta.commit == base_commit
         capable = not required_languages or index_supports_languages(
             project.index.meta, required_languages, adapter_versions(required_languages)
         )
-        if commit_matches and capable:
+        if version_matches and commit_matches and capable:
             return project
     return Project.build(
         root,
@@ -430,6 +480,10 @@ def _evaluate_query(
     include_test_files: bool = False,
     root: Path | None = None,
     metric_cutoffs: Sequence[int] = (),
+    pool_margin: int = CANDIDATE_POOL_MARGIN,
+    enable_candidate_expansion: bool = ENABLE_CANDIDATE_EXPANSION,
+    rerank: bool = RERANK,
+    rerank_min_keep: int = RERANK_MIN_KEEP,
 ) -> dict[str, object]:
     """Run one benchmark query through each route and retain inspectable hits.
 
@@ -466,9 +520,29 @@ def _evaluate_query(
     route_results: dict[str, object] = {}
     for route in routes:
         started = time.perf_counter()
+        result = None  # Do not reuse the preceding route's costs on failure.
         try:
             try:
-                result = project.search(query, route=route, limit=limit)
+                search_kwargs: dict[str, object] = {"route": route, "limit": limit}
+                sig = inspect.signature(project.search)
+                has_var_kw = any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+                )
+                for key, value in (
+                    ("pool_margin", pool_margin),
+                    ("enable_candidate_expansion", enable_candidate_expansion),
+                    ("rerank", rerank),
+                    ("rerank_min_keep", rerank_min_keep),
+                    ("source_root", root),
+                ):
+                    parameter = sig.parameters.get(key)
+                    if has_var_kw or (
+                        parameter is not None
+                        and parameter.kind
+                        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                    ):
+                        search_kwargs[key] = value
+                result = project.search(query, **search_kwargs)
             finally:
                 # Measure only the online search call, not scoring or index setup.
                 wall_elapsed = time.perf_counter() - started
@@ -498,8 +572,31 @@ def _evaluate_query(
                 ],
             }
             understanding = getattr(result, "understanding", None)
+            runtime = getattr(result, "runtime", None)
+            if runtime:
+                route_result["runtime"] = {**runtime, "wall_elapsed_ms": wall_elapsed * 1000}
             if understanding is not None:
                 route_result["understanding"] = understanding
+            rerank_info = getattr(result, "rerank", None)
+            if rerank_info is not None:
+                route_result["rerank"] = dict(rerank_info)
+                pre_rerank_hits = tuple(getattr(result, "pre_rerank_hits", ()) or ())
+                if pre_rerank_hits:
+                    pre_metrics, pre_labels = _score(
+                        pre_rerank_hits,
+                        answers,
+                        candidates,
+                        trace_answers=trace_answers,
+                        include_test_files=include_test_files,
+                        metric_cutoffs=cutoffs,
+                    )
+                    route_result["pre_rerank"] = {
+                        "hits": [
+                            {**_hit_dict(hit), "label": label}
+                            for hit, label in zip(pre_rerank_hits, pre_labels, strict=True)
+                        ],
+                        "metrics": pre_metrics,
+                    }
             supplementation = getattr(result, "supplementation", None)
             if result.route in CODEGEN_ROUTES and supplementation is not None:
                 primary_hits = supplementation.primary_hits
@@ -512,7 +609,7 @@ def _evaluate_query(
                         include_test_files=include_test_files,
                         metric_cutoffs=cutoffs,
                     )
-                    if supplementation.attempted
+                    if supplementation.attempted or primary_hits != tuple(result.hits)
                     else (metrics, labels)
                 )
                 added_ids = set(supplementation.supplemented_symbol_ids)
@@ -551,6 +648,14 @@ def _evaluate_query(
                 "wall_elapsed": wall_elapsed,
                 "hits": [],
             }
+            # Search exceptions carry their tracker snapshot; post-search scoring
+            # or serialization failures retain the already returned measurements.
+            runtime = getattr(result, "runtime", None) or getattr(exc, "codesense_runtime", None)
+            if runtime:
+                route_results[route]["runtime"] = {
+                    **runtime,
+                    "wall_elapsed_ms": wall_elapsed * 1000,
+                }
     return {**base, "skipped": False, "routes": route_results}
 
 
@@ -586,10 +691,29 @@ def _hit_dict(hit: object) -> dict[str, object]:
     }
 
 
+def _thinking_settings() -> dict[str, bool | None]:
+    """One entry-point mapping shared by requests, live meta and saved config."""
+    values = {
+        "brief": BRIEF_ENABLE_THINKING,
+        "codegen": CODEGEN_ENABLE_THINKING,
+        "compiler": COMPILER_ENABLE_THINKING,
+        "judge": JUDGE_ENABLE_THINKING,
+        "rerank": RERANK_ENABLE_THINKING,
+    }
+    for stage, value in values.items():
+        validate_enable_thinking(value, name=f"{stage.upper()}_ENABLE_THINKING")
+    return values
+
+
 def _llm() -> LlmConfig | None:
     if all(route == "lexical" for route in ROUTES):
         return None
-    return LlmConfig.load(base_url=BASE_URL, model=MODEL, timeout=TIMEOUT)
+    return LlmConfig.load(
+        base_url=BASE_URL,
+        model=MODEL,
+        timeout=TIMEOUT,
+        **{f"{stage}_enable_thinking": value for stage, value in _thinking_settings().items()},
+    )
 
 
 def _read_jsonl(path: Path) -> list[Mapping[str, object]]:

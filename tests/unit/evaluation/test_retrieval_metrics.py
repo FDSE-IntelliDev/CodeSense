@@ -5,6 +5,63 @@ from types import SimpleNamespace
 import pytest
 
 
+def test_mrr_separates_file_function_and_class_at_raw_positions() -> None:
+    from evaluation.retrieval_metrics import score_query
+
+    hits = [
+        {"file": "X.java", "name": "run", "kind": "method"},
+        {"file": "A.java", "name": "other", "kind": "method"},
+        {"file": "A.java", "name": "A", "kind": "field"},
+        {"file": "A.java", "name": "run", "kind": "method"},
+        {"file": "A.java", "name": "A", "kind": "class"},
+    ]
+    metrics, _ = score_query(
+        hits,
+        [{"file": "A.java", "functions": ["run"], "classes": ["A"]}],
+        [],
+        trace_answers=[{"file": "X.java", "functions": ["run"]}],
+        include_test_files=False,
+        metric_cutoffs=(1, 2, 3, 4, 5, 10),
+    )
+    assert metrics["file_mrr"] == metrics["mrr"] == 0.5
+    assert metrics["function_mrr"] == 0.25
+    assert metrics["class_mrr"] == 0.2
+    assert metrics["query_plus_trace_answer"]["file_mrr"] == 1
+    assert metrics["query_plus_trace_answer"]["function_mrr"] == 1
+    assert metrics["query_plus_trace_answer"]["class_mrr"] == 0.2
+    for k, file_rr, func_rr, cls_rr in [
+        (1, 0, 0, 0),
+        (2, 0.5, 0, 0),
+        (3, 0.5, 0, 0),
+        (4, 0.5, 0.25, 0),
+        (5, 0.5, 0.25, 0.2),
+        (10, 0.5, 0.25, 0.2),
+    ]:
+        prefix = metrics["at_k"][str(k)]
+        assert [prefix[key] for key in ("file_mrr", "function_mrr", "class_mrr")] == [
+            file_rr,
+            func_rr,
+            cls_rr,
+        ]
+
+
+@pytest.mark.parametrize("hits", [[], [{"file": "A.py", "name": "run", "container": "Wrong"}]])
+def test_mrr_undefined_gold_is_none_and_qualified_function_miss_is_zero(hits) -> None:
+    from evaluation.retrieval_metrics import score_query
+
+    metrics, _ = score_query(
+        hits,
+        [{"file": "A.py", "functions": ["Right.run"]}],
+        [],
+        include_test_files=False,
+        metric_cutoffs=(5,),
+    )
+    assert metrics["function_mrr"] == metrics["at_k"]["5"]["function_mrr"] == 0
+    assert metrics["class_mrr"] is metrics["at_k"]["5"]["class_mrr"] is None
+    file_only, _ = score_query([], [{"file": "A"}], [], include_test_files=False)
+    assert file_only["function_mrr"] is file_only["class_mrr"] is None
+
+
 def test_at_k_preserves_raw_element_positions_and_augmented_gold() -> None:
     from evaluation.retrieval_metrics import score_query
 
@@ -21,6 +78,9 @@ def test_at_k_preserves_raw_element_positions_and_augmented_gold() -> None:
             "function_recall": fn_r,
             "class_recall": cls_r,
             "mrr": 1.0,
+            "file_mrr": 1.0,
+            "function_mrr": 1 / 3 if k >= 3 else 0,
+            "class_mrr": 0.5 if k >= 2 else 0,
         }
     assert metrics["at_k"] == metrics["query_plus_trace_answer"]["at_k"]
 
@@ -43,6 +103,9 @@ def test_at_k_mrr_boundary_empty_hits_and_undefined_gold() -> None:
         "function_recall": None,
         "class_recall": None,
         "mrr": 0,
+        "file_mrr": 0,
+        "function_mrr": None,
+        "class_mrr": None,
     }
     legacy, _ = score_query([], [{"file": "A"}], [], include_test_files=False)
     assert "at_k" not in legacy and "at_k" not in legacy["query_plus_trace_answer"]

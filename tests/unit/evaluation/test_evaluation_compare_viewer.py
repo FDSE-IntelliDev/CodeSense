@@ -223,9 +223,12 @@ class Node {
  constructor(tag) { this.tag=tag; this.children=[]; this.style={}; this.textContent=''; }
  append(...nodes) { this.children.push(...nodes); }
  replaceChildren(...nodes) { this.children=nodes; }
+ setAttribute(name,value) { (this.attributes ||= {})[name]=String(value); }
+ addEventListener(name,fn) { (this.listeners ||= {})[name]=fn; }
 }
 const roots={};
-global.document={createElement:tag=>new Node(tag), getElementById:id=>roots[id] ||= new Node(id)};
+global.document={createElement:tag=>new Node(tag),createElementNS:(ns,tag)=>new Node(tag),
+ getElementById:id=>roots[id] ||= new Node(id)};
 global.EventSource=class {addEventListener() {} close() {}};
 vm.runInThisContext(input.script);
 renderSnapshot(input.snapshot);

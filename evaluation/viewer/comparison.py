@@ -64,6 +64,13 @@ def _comparison_warnings(present: list[tuple[dict, Mapping]]) -> list[str]:
             warnings.append(f"缺少 {field}，无法核验")
         elif len(set(values)) > 1:
             warnings.append(f"{field} 不一致")
+    policies = {
+        value
+        for report, _ in present
+        if isinstance((value := report["meta"].get("source_scope_policy")), str) and value.strip()
+    }
+    if len(policies) > 1:
+        warnings.append("source_scope_policy 不一致")
     return warnings
 
 
@@ -269,10 +276,11 @@ const columns=[['File P','observed_file_precision',1],['File Recall','file_recal
  ['File F1','file_f1',1],['Function P','function_precision',1],
  ['Function Recall','function_recall',1],
  ['Function F1','function_f1',1],['Class P','class_precision',1],['Class Recall','class_recall',1],
- ['Class F1','class_f1',1],['MRR','mrr',1],['First gold rank','first_gold_rank',-1],
+ ['Class F1','class_f1',1],['File MRR','file_mrr',1],['Func MRR','function_mrr',1],
+ ['Cls MRR','class_mrr',1],['First file rank','first_gold_rank',-1],
  ['耗时(s)','elapsed',-1],['返回数','count',0]];
 const rankedColumns=columns.filter(c=>
- ['file_recall','function_recall','class_recall','mrr'].includes(c[1]));
+ ['file_recall','function_recall','class_recall','file_mrr','function_mrr','class_mrr'].includes(c[1]));
 function metric(row,key,group,k){
  if(row.status!=='completed')return null;
  const result=obj(row.result);
@@ -282,7 +290,8 @@ function metric(row,key,group,k){
  let metrics=obj(result.metrics);
  if(group==='augmented')metrics=obj(metrics.query_plus_trace_answer);
  if(k!==undefined)metrics=obj(obj(metrics.at_k)[k]);
- return number(metrics[key]??(key==='observed_file_precision'?metrics.file_precision:null));
+ return number(metrics[key]??(key==='observed_file_precision'?metrics.file_precision:
+   key==='file_mrr'?metrics.mrr:null));
 }
 function table(rows,group,comparable,k){
  const wrap=el('div','scroll'),t=el('table'),head=el('thead'),tr=el('tr');
@@ -389,17 +398,89 @@ function renderRecord(record){
    });
  });card.append(ranked);rows.forEach(row=>card.append(details(row)));return card;
 }
+function renderOverallComparison(parent,reports,{comparableWarning=''}={}){
+ // Read saved macro averages, preserving each report's denominator. Different
+ // query sets are not paired experiments, so these tables never mark winners.
+ const rows=[];
+ reports.forEach(report=>{
+   const routes=obj(obj(report.summary).routes);
+   const names=new Set([...list(obj(report.meta).routes),...Object.keys(routes)]);
+   names.forEach(route=>rows.push({name:report.name+' / '+route,report:report.name,route,
+     family:paretoFamily(route),latency_scope:obj(report.meta).latency_scope,
+     data:obj(routes[route]),recorded:Object.keys(obj(routes[route])).length>0}));
+ });
+ if(!rows.length)return;
+ parent.append(el('h2','','所有 query · 总体结果对比'));
+ parent.append(el('p','muted','优先使用各报告已保存的整体指标（宏平均），'+
+   '缺失 MRR 按保存结果离线补算。'+
+   '有效 query 数、覆盖范围可能不同；未记录显示 —，不标记优劣。'+
+   'Func/Cls MRR 均值仅包含有对应 gold 的 query。'+
+   'final 为最终结果，primary 为 lexical 补齐前的结果。'));
+ function summaryTable(mode){
+   const wrap=el('div','scroll'),t=el('table','summary-comparison'),head=el('tr');
+   const cols=columns.filter(c=>c[2]===1);
+   ['Baseline / route','结果','总 query','有效 query','失败',...cols.map(c=>c[0])]
+     .forEach(label=>head.append(el('th','',label)));
+   if(mode==='final')head.append(el('th','','折算 Token（均值）'),el('th','','LLM 轮次'),
+     el('th','','Tokens / Gold Hit'),el('th','','File Recall / 10K 唯一输入'));
+   t.append(head);
+   rows.forEach(row=>{
+     const raw=mode==='primary'?obj(row.data.primary):mode==='augmented'?
+       obj(row.data.query_plus_trace_answer):row.data;
+     const values=obj(raw.metrics||raw),recorded=Object.keys(raw).length>0;
+     const tr=el('tr');
+     tr.append(el('td','',row.name),el('td','',(mode==='augmented'?'query + trace':mode)+
+       (recorded?'':'（未记录）')),
+       el('td','',format(mode==='primary'?null:row.data.queries)),
+       el('td','',format(mode==='primary'?(raw.queries??values.queries):row.data.completed)),
+       el('td','',format(mode==='primary'?null:row.data.errors)));
+     cols.forEach(([,key])=>tr.append(el('td','',format(values[key]??
+       (key==='observed_file_precision'?values.file_precision:key==='file_mrr'?values.mrr:null)))));
+     if(mode==='final'){
+       const usage=summaryTokenUsage(row.data);
+       tr.append(tokenUsageCell(usage,{perQueryLabel:' /题'}),
+         el('td','',tokenFormat(usage?.llm_calls,2)),efficiencyCell(row.data),
+         recallEfficiencyCell(row.data));
+     }
+     t.append(tr);
+   });wrap.append(t);return wrap;
+ }
+ parent.append(summaryTable('final'));
+ parent.append(paretoChart(rows,{comparableWarning}));
+ const primary=el('details');primary.append(el('summary','','补齐前 primary · 总体对比'));
+ primary.append(summaryTable('primary'));parent.append(primary);
+ const augmented=el('details');augmented.append(el('summary','','Query + trace answer · 总体对比'));
+ augmented.append(summaryTable('augmented'));parent.append(augmented);
+ const ranked=el('details');ranked.append(el('summary','','多 K · 总体对比'));
+ ['query','augmented'].forEach(group=>{
+   const metricRows=rows.map(row=>({name:row.name,status:row.recorded?'completed':'missing',
+     result:{metrics:row.data}}));
+   const keys=new Set();rows.forEach(row=>{
+     const metrics=group==='query'?row.data:obj(row.data.query_plus_trace_answer);
+     Object.keys(obj(metrics.at_k)).filter(k=>/^[1-9][0-9]*$/.test(k)).forEach(k=>keys.add(k));
+   });
+   [...keys].sort((a,b)=>Number(a)-Number(b)).forEach(k=>{
+     ranked.append(el('h4','',(group==='query'?'Query':'Query + trace')+' @'+k),
+       table(metricRows,group,false,k));
+   });
+ });parent.append(ranked);
+}
 function renderSnapshot(snapshot){
  const reports=document.getElementById('reports');reports.replaceChildren();
- reports.append(el('p','','只读取已保存指标；— 表示未记录/无对应 gold，不是零分。'+
+ reports.append(el('p','','优先读取已保存指标，缺失 MRR 可离线补算；'+
+   '— 表示数据不足/无对应 gold，不是零分。'+
    '绿色为可比条件下的最佳值。'));
  reports.append(el('p','muted','耗时保留各报告计量范围，不同范围不高亮快慢；'+
-   '缺失 query 不当零分，不重新计算分数。'));
+   '缺失 query 不当零分；离线补算不重新运行搜索或修改报告文件。'));
  list(obj(snapshot.meta).reports).forEach(report=>{
    const meta=obj(report.meta);reports.append(el('p','muted',report.name+' · '+report.path+
      ' · Top '+String(meta.search_limit??'未知')+
      ' · cutoffs '+JSON.stringify(meta.metric_cutoffs||[])));
  });
+ const incompatible=list(snapshot.records).some(record=>list(record.warnings).length ||
+   list(record.results).some(row=>row.status!=='completed'));
+ renderOverallComparison(reports,list(obj(snapshot.meta).reports),{
+   comparableWarning:incompatible?'query、gold、版本或预算不一致/缺失，请核对逐 query 警告':''});
  const container=document.getElementById('records');container.replaceChildren();
  list(snapshot.records).forEach(record=>container.append(renderRecord(record)));
  document.getElementById('progress').textContent=

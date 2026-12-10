@@ -190,6 +190,7 @@ def viewer_page(*, connect: bool = True) -> str:
     __UNDERSTANDING_SCRIPT__
     const seen = new Set();
     let routeOrder = [];
+    let summaryMeta = {};
 
     function element(tag, className, text) {
       const node = document.createElement(tag);
@@ -201,6 +202,10 @@ def viewer_page(*, connect: bool = True) -> str:
     function sequence(value) { return Array.isArray(value) ? value : []; }
     function mapping(value) { return value && typeof value === 'object' ? value : {}; }
     function metric(value) { return typeof value === 'number' ? value.toFixed(3) : '—'; }
+    function metricValue(values, key) {
+      // Legacy MRR records file relevance only; never copy it into symbol MRR.
+      return values[key] ?? (key === 'file_mrr' ? values.mrr : undefined);
+    }
     function functionName(value) {
       return String(value || '').trim().split('(', 1)[0].split('.').pop();
     }
@@ -284,13 +289,14 @@ def viewer_page(*, connect: bool = True) -> str:
       const grid = element('div', 'metrics');
       [['Observed file precision','observed_file_precision'],['File recall','file_recall'],
        ['File F1','file_f1'],
-       ['MRR','mrr'],['First gold rank','first_gold_rank'],
+       ['File MRR','file_mrr'],['Func MRR','function_mrr'],['Cls MRR','class_mrr'],
+       ['First file rank','first_gold_rank'],
        ['Function precision','function_precision'],['Function recall','function_recall'],
        ['Function F1','function_f1'],
        ['Class precision','class_precision'],['Class recall','class_recall'],['Class F1','class_f1']]
         .forEach(([label, key]) => {
           const item = element('div', 'metric', label);
-          item.append(element('b', '', metric(metrics[key])));
+          item.append(element('b', '', metric(metricValue(metrics,key))));
           grid.append(item);
         });
       parent.append(grid);
@@ -302,15 +308,16 @@ def viewer_page(*, connect: bool = True) -> str:
       parent.append(element('div', 'block-title', title + ' · K 按代码元素计数'));
       const table = element('table', 'ranked');
       const header = element('tr');
-      ['K','File Recall','Function Recall','Class Recall','MRR','有效 query (file/function/class)'].forEach(
+      ['K','File Recall','Function Recall','Class Recall','File MRR','Func MRR','Cls MRR',
+       '有效 query (file/function/class)'].forEach(
         text => header.append(element('th', '', text)));
       table.append(header);
       entries.forEach(([k, raw]) => {
         const values = mapping(raw);
         const row = element('tr');
         row.append(element('td', '', k));
-        ['file_recall','function_recall','class_recall','mrr'].forEach(
-          key => row.append(element('td', '', metric(values[key]))));
+        ['file_recall','function_recall','class_recall','file_mrr','function_mrr','class_mrr'].forEach(
+          key => row.append(element('td', '', metric(metricValue(values,key)))));
         row.append(element('td', '', values.queries === undefined ? '—' :
           [values.queries,values.function_queries,values.class_queries].join('/')));
         table.append(row);
@@ -404,11 +411,70 @@ def viewer_page(*, connect: bool = True) -> str:
       document.getElementById('progress').textContent = '已完成 ' + seen.size + ' 条 query';
     }
 
-    function renderSummary(summary, target) {
+    function renderSummaryOverview(parent, routeSummary, meta) {
+      // Use saved aggregates, including their own sample counts. Missing primary
+      // data is never replaced with final metrics or fabricated zero scores.
+      const entries = Object.entries(routeSummary);
+      if (!entries.length) return;
+      parent.append(element('div', 'block-title', '本次评估整体效果'));
+      parent.append(element('div', 'route-meta',
+        'final：最终返回结果；primary：lexical 补齐前的脚本结果。' +
+        '两者有效 query 数可能不同；Func/Cls MRR 均值仅包含有对应 gold 的 query。' +
+        '离线加载时可按保存的结果补算缺失 MRR；其余缺失指标显示 —。'));
+      const wrap = element('div');
+      wrap.style.overflowX = 'auto';
+      const table = element('table', 'ranked summary-overview');
+      const header = element('tr');
+      const columns = [
+        ['File P','observed_file_precision'],['File Recall','file_recall'],
+        ['File F1','file_f1'],['Function P','function_precision'],
+        ['Function Recall','function_recall'],['Function F1','function_f1'],
+        ['Class P','class_precision'],['Class Recall','class_recall'],
+        ['Class F1','class_f1'],['File MRR','file_mrr'],
+        ['Func MRR','function_mrr'],['Cls MRR','class_mrr']
+      ];
+      ['策略','结果','有效 query',...columns.map(column => column[0]),
+       '折算 Token（均值）','Tokens / Gold Hit'].forEach(
+        title => header.append(element('th', '', title)));
+      table.append(header);
+      function addRow(route, mode, values, count, recorded) {
+        const row = element('tr');
+        row.append(element('td', '', route),
+          element('td', '', mode + (recorded ? '' : '（未记录）')),
+          element('td', '', typeof count === 'number' && Number.isFinite(count) ? count : '—'));
+        columns.forEach(([, key]) => row.append(element('td', '', metric(metricValue(values,key) ??
+          (key === 'observed_file_precision' ? values.file_precision : undefined)))));
+        row.append(tokenUsageCell(mode==='final'?summaryTokenUsage(values):null,{perQueryLabel:' /题'}));
+        row.append(mode==='final'?efficiencyCell(values):element('td','','—'));
+        table.append(row);
+      }
+      entries.forEach(([route, raw]) => {
+        const data = mapping(raw);
+        addRow(route, 'final', data, data.completed, true);
+        const primary = mapping(data.primary);
+        const recorded = Object.keys(primary).length > 0;
+        // Discover other routes dynamically; any future route can supply primary.
+        if (route === 'codegen' || route === 'ultra-codegen' || recorded) {
+          const metrics = mapping(primary.metrics || primary);
+          addRow(route, 'primary', metrics, primary.queries ?? metrics.queries, recorded);
+        }
+      });
+      wrap.append(table);
+      parent.append(wrap);
+      const costEntries=entries.map(([route,data])=>({name:route,report:'',route,
+        family:paretoFamily(route),data,latency_scope:mapping(meta).latency_scope}));
+      if(costEntries.length>=2 && costEntries.some(
+        e=>mapping(mapping(e.data).token_usage).queries_with_usage>0)){
+        parent.append(paretoChart(costEntries));
+      }
+    }
+
+    function renderSummary(summary, target, meta=summaryMeta) {
       const section = target || document.getElementById('summary');
       section.style.display = 'block';
       section.replaceChildren(element('h2', '', '评测完成'));
       const routeSummary = mapping(summary.routes || summary);
+      renderSummaryOverview(section, routeSummary, meta);
       Object.entries(routeSummary).forEach(([route, values]) => {
         const data = mapping(values);
         const augmented = mapping(data.query_plus_trace_answer);
@@ -417,10 +483,13 @@ def viewer_page(*, connect: bool = True) -> str:
           String(data.queries || 0) + ' completed · observed file P/R/F1 ' +
           metric(data.observed_file_precision) + '/' + metric(data.file_recall) + '/' +
           metric(data.file_f1) +
-          ' · MRR ' + metric(data.mrr)));
+          ' · File/Func/Cls MRR ' + ['file_mrr','function_mrr','class_mrr']
+            .map(key => metric(metricValue(data,key))).join('/')));
         section.append(element('div', 'route-meta', 'query + trace answer P/R/F1 ' +
           metric(augmented.observed_file_precision) + '/' + metric(augmented.file_recall) + '/' +
           metric(augmented.file_f1) +
+          ' · File/Func/Cls MRR ' + ['file_mrr','function_mrr','class_mrr']
+            .map(key => metric(metricValue(augmented,key))).join('/') +
           ' · trace coverage (' + String(traceCoverage.traces || 0) + ' traces) file/function recall ' +
           metric(traceCoverage.file_recall) + '/' + metric(traceCoverage.function_recall) +
           ' · class recall ' + metric(traceCoverage.class_recall)));
@@ -458,7 +527,10 @@ def viewer_page(*, connect: bool = True) -> str:
     }
 
     function applySnapshot(snapshot) {
-      routeOrder = sequence(mapping(snapshot.meta).routes).map(String);
+      // Retain the current report's scope for a later SSE summary event; replace
+      // it on every snapshot so loading another report cannot reuse stale scope.
+      summaryMeta = mapping(snapshot.meta);
+      routeOrder = sequence(summaryMeta.routes).map(String);
       sequence(snapshot.records).forEach(renderRecord);
       if (snapshot.summary) renderSummary(snapshot.summary);
     }

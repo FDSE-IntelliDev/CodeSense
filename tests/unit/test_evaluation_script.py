@@ -13,6 +13,180 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "evaluation.py"
 
 
+def test_evaluation_llm_threads_per_stage_thinking_switches(monkeypatch):
+    module = _load_script()
+    monkeypatch.setenv("CODESENSE_API_KEY", "test")
+    stages = {"BRIEF": False, "CODEGEN": True, "COMPILER": None, "JUDGE": False, "RERANK": False}
+    for stage, value in stages.items():
+        monkeypatch.setattr(module, f"{stage}_ENABLE_THINKING", value, raising=False)
+    config = module._llm()
+    assert all(
+        getattr(config, f"{stage.lower()}_enable_thinking") is value
+        for stage, value in stages.items()
+    )
+
+
+def test_evaluation_query_forwards_rerank_min_keep_and_preserves_rerank_audit():
+    from codesense.search import SearchResult
+
+    module = _load_script()
+    captured = {}
+    audit = {"tier_counts": {"high": 1, "medium": 0, "low": 0}, "topped_up_count": 4}
+
+    def run(query, **kwargs):
+        captured.update(kwargs)
+        return SearchResult(query, route="codegen", rerank=audit)
+
+    result = module._evaluate_query(
+        SimpleNamespace(search=run),
+        {"query": "q", "answer": [{"file": "A"}]},
+        routes=("codegen",),
+        limit=20,
+        rerank_min_keep=5,
+    )["routes"]["codegen"]
+    assert captured["rerank_min_keep"] == 5
+    assert result["rerank"] == audit
+
+
+def test_evaluation_query_handles_pre_rerank_backfill_with_rerank_denoising():
+    from codesense.search import CodegenSupplementation, Hit, SearchResult
+
+    module = _load_script()
+    primary = Hit(1, 1, "impl", "class", "Impl.java", 1, 0.8)
+    backfill_gold = Hit(2, 2, "reader", "class", "Reader.java", 1, 0.7)
+    backfill_noise = Hit(3, 3, "other", "class", "Other.java", 1, 0.6)
+    reranked_first = Hit(1, 2, "reader", "class", "Reader.java", 1, 0.7, why="rerank:high:gold")
+    reranked_second = Hit(2, 1, "impl", "class", "Impl.java", 1, 0.8, why="rerank:medium:impl")
+
+    def run(query, **kwargs):
+        return SearchResult(
+            query,
+            hits=[reranked_first, reranked_second],
+            route="codegen",
+            supplementation=CodegenSupplementation((primary,), True, (2, 3)),
+            pre_rerank_hits=(primary, backfill_gold, backfill_noise),
+            rerank={"enabled": True, "status": "completed", "output_count": 2},
+        )
+
+    result = module._evaluate_query(
+        SimpleNamespace(search=run),
+        {"query": "q", "answer": [{"file": "Reader.java"}]},
+        routes=("codegen",),
+        limit=20,
+    )["routes"]["codegen"]
+    assert result["metrics"]["file_recall"] == 1.0
+    assert result["metrics"]["file_mrr"] == 1.0
+    assert result["primary"]["metrics"]["file_recall"] == 0.0
+    assert result["pre_rerank"]["metrics"]["file_recall"] == 1.0
+    assert [hit["source"] for hit in result["hits"]] == ["lexical_backfill", "codegen"]
+    assert result["retrieval_mode"] == "codegen_with_lexical_backfill"
+
+
+def test_evaluation_does_not_forward_positional_only_options_as_keywords():
+    from codesense.search import Hit, SearchResult
+
+    captured = []
+
+    class Adapter:
+        def search(self, query, rerank_min_keep=10, /, *, route, limit):
+            captured.append(rerank_min_keep)
+            return SearchResult(query, [Hit(1, 1, "work", "function", "A.py", 1, 1.0)], route)
+
+    result = _load_script()._evaluate_query(
+        Adapter(),
+        {"query": "q", "answer": [{"file": "A.py"}]},
+        routes=("codegen",),
+        limit=20,
+        rerank_min_keep=5,
+    )["routes"]["codegen"]
+    assert "error" not in result
+    assert captured == [10]  # Unsupported optional keyword leaves the adapter default intact.
+    assert result["metrics"]["file_recall"] == 1
+
+
+def test_evaluation_report_config_records_thinking_and_rerank_min_keep(tmp_path, monkeypatch):
+    from evaluation.viewer.reports import read_evaluation_report
+
+    module = _load_script()
+    output = tmp_path / "report.json"
+    captured = {}
+    monkeypatch.setattr(module, "_read_jsonl", lambda *a: [])
+    monkeypatch.setattr(module, "_llm", lambda: None)
+    monkeypatch.setattr(module, "OUTPUT", str(output))
+    monkeypatch.setattr(module, "RUN_ONLY", False)
+    monkeypatch.setattr(module, "START_FROM", False)
+    monkeypatch.setattr(module, "RERANK_MIN_KEEP", 5, raising=False)
+    monkeypatch.setattr(module, "RERANK_ENABLE_THINKING", False, raising=False)
+    monkeypatch.setattr(module, "_start_viewer", lambda meta: captured.update(meta))
+    assert module.main() == 0
+    report = json.loads(output.read_text())
+    expected = {"brief": None, "codegen": None, "compiler": None, "judge": None, "rerank": False}
+    assert report["config"]["thinking"] == captured["thinking"] == expected
+    assert report["config"]["rerank_min_keep"] == captured["rerank_min_keep"] == 5
+    meta = read_evaluation_report(output)["meta"]
+    assert meta["thinking"] == expected and meta["rerank_min_keep"] == 5
+
+
+@pytest.mark.parametrize("bad", [-1, True])
+def test_evaluation_rejects_invalid_rerank_min_keep_before_reading_input(monkeypatch, bad):
+    module = _load_script()
+    monkeypatch.setattr(module, "RERANK_MIN_KEEP", bad, raising=False)
+    monkeypatch.setattr(module, "_read_jsonl", lambda *a: pytest.fail("read before validation"))
+    with pytest.raises(ValueError, match="RERANK_MIN_KEEP"):
+        module.main()
+
+
+def test_evaluation_persists_route_runtime_token_usage():
+    from codesense.llm.usage import zero_token_usage
+    from codesense.search import SearchResult
+
+    runtime = {"token_usage": zero_token_usage().to_dict()}
+    project = SimpleNamespace(
+        search=lambda *args, **kwargs: SearchResult("q", route="lexical", runtime=runtime)
+    )
+    result = _load_script()._evaluate_query(
+        project, {"query": "q", "answer": [{"file": "A"}]}, routes=("lexical",), limit=20
+    )["routes"]["lexical"]
+    assert result["runtime"]["token_usage"]["total_tokens"] == 0
+    assert result["runtime"]["wall_elapsed_ms"] >= 0
+    assert "wall_elapsed_ms" not in runtime  # Observer fields do not mutate the search result.
+
+
+@pytest.mark.parametrize("failure", ["search", "score"])
+def test_failed_evaluation_retains_known_cost_without_leaking_to_next_route(monkeypatch, failure):
+    from codesense.llm.usage import normalize_openai_usage
+    from codesense.search import SearchResult
+
+    runtime = {
+        "token_usage": normalize_openai_usage(
+            {"prompt_tokens": 10, "completion_tokens": 2}
+        ).to_dict()
+    }
+    module = _load_script()
+
+    def run(query, *, route, **kwargs):
+        if failure == "score" and route == "codegen":
+            return SearchResult(query, route=route, runtime=runtime)
+        error = RuntimeError("search failed")
+        if route == "codegen":
+            error.codesense_runtime = runtime
+        raise error
+
+    monkeypatch.setattr(
+        module, "_score", lambda *a, **k: (_ for _ in ()).throw(ValueError("score failed"))
+    )
+    result = module._evaluate_query(
+        SimpleNamespace(search=run),
+        {"query": "q", "answer": [{"file": "A"}]},
+        routes=("codegen", "planned"),
+        limit=20,
+    )["routes"]
+    assert "error" in result["codegen"]
+    assert result["codegen"]["runtime"]["token_usage"]["total_tokens"] == 12
+    assert result["codegen"]["runtime"]["wall_elapsed_ms"] >= 0
+    assert "runtime" not in result["planned"]
+
+
 @pytest.mark.parametrize("route", ["codegen", "ultra-codegen"])
 def test_codegen_primary_metrics_and_hit_sources_are_preserved(route) -> None:
     from codesense.search import CodegenSupplementation, Hit, SearchResult
@@ -43,7 +217,17 @@ def test_codegen_primary_metrics_and_hit_sources_are_preserved(route) -> None:
         limit=20,
         metric_cutoffs=(1, 5, 20),
     )["routes"][route]
-    assert calls == [{"route": route, "limit": 20}]
+    assert calls == [
+        {
+            "route": route,
+            "limit": 20,
+            "pool_margin": module.CANDIDATE_POOL_MARGIN,
+            "enable_candidate_expansion": module.ENABLE_CANDIDATE_EXPANSION,
+            "rerank": module.RERANK,
+            "rerank_min_keep": module.RERANK_MIN_KEEP,
+            "source_root": None,
+        }
+    ]
     assert result["metrics"]["file_recall"] == 1
     assert result["primary"]["metrics"]["file_recall"] == 0
     assert result["metrics"]["at_k"]["1"]["file_recall"] == 0
@@ -55,7 +239,7 @@ def test_codegen_primary_metrics_and_hit_sources_are_preserved(route) -> None:
     assert result["script"] == "original" and result["route_fidelity"] is True
 
 
-@pytest.mark.parametrize("limit,cutoffs", [(20, (50,)), (21, ())])
+@pytest.mark.parametrize("limit,cutoffs", [(20, (50,)), (-1, ())])
 @pytest.mark.parametrize("route", ["codegen", "ultra-codegen"])
 def test_invalid_budget_fails_before_evaluation_side_effects(
     monkeypatch, limit, cutoffs, route
@@ -92,7 +276,7 @@ def test_evaluate_query_keeps_four_independent_routes(degraded):
                 actual,
                 "script-" + route,
                 elapsed=7.0,
-                understanding=understanding if route == "ultra-codegen" else None,
+                understanding=understanding if route in {"planned", "ultra-codegen"} else None,
                 supplementation=CodegenSupplementation((hit,), False)
                 if actual in {"codegen", "ultra-codegen"}
                 else None,
@@ -104,6 +288,7 @@ def test_evaluate_query_keeps_four_independent_routes(degraded):
     assert calls == ["lexical", "planned", "codegen", "ultra-codegen"]
     assert list(result) == calls
     assert result["codegen"]["script"] == "script-codegen"
+    assert result["planned"]["understanding"] == understanding
     ultra = result["ultra-codegen"]
     assert ultra["understanding"] == understanding and ultra["elapsed"] == 7
     assert ultra["actual_route"] == ("codegen" if degraded else "ultra-codegen")
@@ -374,6 +559,9 @@ def test_score_reports_file_and_function_metrics_without_test_gold() -> None:
         "file_f1": pytest.approx(0.8),
         "first_gold_rank": 1,
         "mrr": 1.0,
+        "file_mrr": 1.0,
+        "function_mrr": 1.0,
+        "class_mrr": None,
         "function_precision": 0.25,
         "function_recall": 1.0,
         "function_f1": pytest.approx(0.4),

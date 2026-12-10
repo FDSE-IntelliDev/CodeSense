@@ -43,7 +43,7 @@ def unified_page() -> str:
         + single.content("script")
         + """
 return {renderSummary,apply(snapshot){
- const previousSeen=[...seen],previousRoutes=routeOrder;
+ const previousSeen=[...seen],previousRoutes=routeOrder,previousMeta=summaryMeta;
  try {
  seen.clear();document.getElementById('records').replaceChildren();
  document.getElementById('summary').replaceChildren();
@@ -51,7 +51,8 @@ return {renderSummary,apply(snapshot){
  document.getElementById('progress').textContent='共 0 条 query';
  applySnapshot(snapshot);
  }catch(error){
-   seen.clear();previousSeen.forEach(key=>seen.add(key));routeOrder=previousRoutes;throw error;
+   seen.clear();previousSeen.forEach(key=>seen.add(key));routeOrder=previousRoutes;
+   summaryMeta=previousMeta;throw error;
  }
 }};})();
 const compareUI=(()=>{
@@ -169,7 +170,7 @@ const unifiedApp=(()=>{
          if(!report.summary)return;
          const fold=document.createElement('details'),target=document.createElement('div');
          fold.append(text('summary',report.name+' · 原报告汇总 / Trace coverage'),target);
-         singleUI.renderSummary(report.summary,target);node('summary').append(fold);
+         singleUI.renderSummary(report.summary,target,report.meta||{});node('summary').append(fold);
        });
      }else singleUI.apply(value.snapshot);
      }catch(error){

@@ -20,8 +20,11 @@ class Node {
  replaceChildren(...nodes){this.children=nodes}
  get childNodes(){return this.children}
  addEventListener(name,fn){this.listeners[name]=fn}
+ setAttribute(name,value){(this.attributes ||= {})[name]=String(value)}
+ getAttribute(name){return (this.attributes||{})[name]??null}
 }
 const roots={};global.document={createElement:tag=>new Node(tag),
+ createElementNS:(ns,tag)=>new Node(tag),
  getElementById:id=>roots[id] ||= new Node(id)};
 global.EventSource=class{constructor(){throw Error('offline component opened SSE')}};
 const input=JSON.parse(fs.readFileSync(0,'utf8'));vm.runInThisContext(input.script);

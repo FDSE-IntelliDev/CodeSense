@@ -19,6 +19,24 @@ function appendUnderstanding(parent,record){
    const result=document.createElement('pre');
    result.textContent=JSON.stringify(record.result,null,2);detail.append(result);
  }
+ if(record.probe_status!==undefined){
+   const probe=document.createElement('details'),label=document.createElement('summary');
+   const seconds=typeof record.probe_elapsed==='number' && Number.isFinite(record.probe_elapsed)
+     ?record.probe_elapsed.toFixed(3)+'s':'—';
+   label.textContent='Grounded Probe · '+String(record.probe_status)+' · '+seconds+
+     (record.probe_truncated?' · truncated':'');
+   probe.append(label);
+   if(record.probe_error){
+     const error=document.createElement('p');error.textContent=String(record.probe_error);
+     error.className='error';probe.append(error);
+   }
+   if(record.probe!==undefined && record.probe!==null){
+     const content=document.createElement('pre');
+     content.textContent=JSON.stringify(record.probe,null,2);
+     probe.append(content);
+   }
+   detail.append(probe);
+ }
  parent.append(detail);
 }
 """

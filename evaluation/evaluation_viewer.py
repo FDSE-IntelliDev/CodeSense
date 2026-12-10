@@ -1,12 +1,15 @@
 """Start the unified evaluation viewer; implementation lives in viewer/."""
 
+import sys
 from pathlib import Path
 
 if __package__:
     from .viewer.app import serve
 else:
-    # Direct execution places evaluation/ (not the repository) on sys.path.
-    from viewer.app import serve
+    # Include the repository for the shared offline scoring modules as well as
+    # the viewer package when launched directly from an arbitrary directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from evaluation.viewer.app import serve
 
 PORT = 8767
 ROOTS = {

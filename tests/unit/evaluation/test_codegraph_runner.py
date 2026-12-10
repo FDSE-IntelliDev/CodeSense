@@ -7,6 +7,16 @@ import pytest
 from tests.codegraph_support import make_cli, make_git_checkout
 
 
+def test_codegraph_success_and_empty_search_record_explicit_zero_usage(tmp_path):
+    runner, benchmark, output, _ = _setup(tmp_path, ["run", "empty"])
+    report = json.loads(runner.run(benchmark, output).read_text())
+    for case in report["cases"]:
+        runtime = case["evaluation"]["routes"][runner.ROUTE]["runtime"]
+        assert runtime["token_usage"]["protocol"] == "none"
+        assert runtime["token_usage"]["total_tokens"] == runtime["token_usage"]["llm_calls"] == 0
+        assert runtime["search_elapsed_ms"] >= 0
+
+
 def _setup(tmp_path, queries, *, metric_cutoffs=()):
     from evaluation.codegraph.adapter import CodeGraphAdapter
     from evaluation.codegraph.index import CodeGraphIndexManager

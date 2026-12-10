@@ -11,6 +11,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from codesense.llm.usage import zero_token_usage
 from evaluation.retrieval_metrics import (
     gold_problems,
     mapping_records,
@@ -216,6 +217,12 @@ class CodeGraphRunner:
                 "elapsed": elapsed,
                 "wall_elapsed": elapsed,
                 "latency_scope": "cli_command",
+                "runtime": {
+                    "model_requested": None,
+                    "usage_available": True,
+                    "search_elapsed_ms": elapsed * 1000,
+                    "token_usage": zero_token_usage().to_dict(),
+                },
                 "raw": raw,
                 "metrics": metrics,
                 "retrieval_stats": retrieval_stats(result.hits, requested_limit=self.limit),

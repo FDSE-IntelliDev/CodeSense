@@ -67,6 +67,8 @@ def _prefix_metrics(
     matched_functions: set[tuple[str, str]] = set()
     matched_classes: set[tuple[str, str]] = set()
     first_rank: int | None = None
+    first_function_rank: int | None = None
+    first_class_rank: int | None = None
     offset = 0
     result = {}
     for k in cutoffs:
@@ -81,9 +83,13 @@ def _prefix_metrics(
             function = (file, _hit_callable_name(hit, file=file))
             if function in gold_functions:
                 matched_functions.add(function)
+                if first_function_rank is None:
+                    first_function_rank = offset
             class_name = _hit_class_name(hit, file=file)
             if _hit_kind(hit) == "class" and (file, class_name) in gold_classes:
                 matched_classes.add((file, class_name))
+                if first_class_rank is None:
+                    first_class_rank = offset
         result[str(k)] = {
             "file_recall": _ratio(len(matched_files), len(gold_files)),
             "function_recall": _ratio(len(matched_functions), len(gold_functions))
@@ -92,7 +98,10 @@ def _prefix_metrics(
             "class_recall": _ratio(len(matched_classes), len(gold_classes))
             if gold_classes
             else None,
-            "mrr": 1 / first_rank if first_rank is not None else 0.0,
+            "mrr": _reciprocal_rank(first_rank),  # Legacy alias for file_mrr.
+            "file_mrr": _reciprocal_rank(first_rank),
+            "function_mrr": _reciprocal_rank(first_function_rank) if gold_functions else None,
+            "class_mrr": _reciprocal_rank(first_class_rank) if gold_classes else None,
         }
     return result
 
@@ -260,6 +269,35 @@ def _location_metrics(
     matched_classes = [pair for pair in gold_classes if pair in hit_class_set]
     class_precision = _ratio(len(matched_classes), len(hit_classes)) if gold_classes else None
     class_recall = _ratio(len(matched_classes), len(gold_classes)) if gold_classes else None
+    # Preserve raw element positions: unrelated files/types still occupy ranks.
+    # Identity matching is shared with recall, including Python qualified names.
+    gold_function_set, gold_class_set = set(gold_functions), set(gold_classes)
+    first_function_rank = (
+        next(
+            (
+                rank
+                for rank, hit in enumerate(hits, 1)
+                if (_hit_file(hit), _hit_callable_name(hit, file=_hit_file(hit)))
+                in gold_function_set
+            ),
+            None,
+        )
+        if gold_functions
+        else None
+    )
+    first_class_rank = (
+        next(
+            (
+                rank
+                for rank, hit in enumerate(hits, 1)
+                if _hit_kind(hit) == "class"
+                and (_hit_file(hit), _hit_class_name(hit, file=_hit_file(hit))) in gold_class_set
+            ),
+            None,
+        )
+        if gold_classes
+        else None
+    )
     return {
         "gold_files": gold_files,
         "gold_functions": [_pair_dict(pair) for pair in gold_functions],
@@ -271,7 +309,10 @@ def _location_metrics(
         "file_recall": file_recall,
         "file_f1": _f1(file_precision, file_recall),
         "first_gold_rank": first_gold_rank,
-        "mrr": 1 / first_gold_rank if first_gold_rank is not None else 0.0,
+        "mrr": _reciprocal_rank(first_gold_rank),  # Legacy alias for file_mrr.
+        "file_mrr": _reciprocal_rank(first_gold_rank),
+        "function_mrr": _reciprocal_rank(first_function_rank) if gold_functions else None,
+        "class_mrr": _reciprocal_rank(first_class_rank) if gold_classes else None,
         "function_precision": function_precision,
         "function_recall": function_recall,
         "function_f1": _f1(function_precision, function_recall),
@@ -279,6 +320,11 @@ def _location_metrics(
         "class_recall": class_recall,
         "class_f1": _f1(class_precision, class_recall),
     }
+
+
+def _reciprocal_rank(rank: int | None) -> float:
+    """A scoreable query with no match contributes zero to its type's mean."""
+    return 1 / rank if rank is not None else 0.0
 
 
 def _is_test_file(file: str) -> bool:

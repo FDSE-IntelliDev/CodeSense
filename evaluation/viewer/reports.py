@@ -6,7 +6,15 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
+from codesense.llm.usage import ATOM_FIELDS, TOKEN_USAGE_SCHEMA, extract_token_usage
+from evaluation.retrieval_report import summarize_token_usage
+
 from .live import LiveEvaluationViewer
+from .mrr import complete_saved_mrr
+
+
+def _mapping(value: object) -> Mapping:
+    return value if isinstance(value, Mapping) else {}
 
 
 def read_evaluation_report(path: Path) -> dict[str, object]:
@@ -16,7 +24,7 @@ def read_evaluation_report(path: Path) -> dict[str, object]:
 
 
 def normalise_evaluation_report(raw: object) -> dict[str, object]:
-    """Adapt an already-read report without reopening a path or changing scores."""
+    """Adapt saved reports and complete missing MRR without rerunning searches."""
     if not isinstance(raw, Mapping):
         raise ValueError("evaluation report must contain a JSON object")
     cases = raw.get("cases")
@@ -36,8 +44,11 @@ def normalise_evaluation_report(raw: object) -> dict[str, object]:
             "metric_cutoffs",
             "codegen_candidate_limit",
             "include_test_files",
+            "source_scope_policy",
             "latency_scope",
             "model",
+            "rerank_min_keep",
+            "thinking",
         ):
             if key in config:
                 meta[key] = config[key]
@@ -90,14 +101,76 @@ def normalise_evaluation_report(raw: object) -> dict[str, object]:
             routes.update(dict.fromkeys(actual))
     meta["routes"] = list(routes)
 
+    summary_routes = complete_saved_mrr(
+        records, summary if isinstance(summary, Mapping) else {}, meta
+    )
+    summary_routes = complete_saved_token_usage(records, summary_routes)
     return {
         "meta": meta,
         "records": records,
         "summary": {
-            "routes": dict(summary) if isinstance(summary, Mapping) else {},
+            "routes": summary_routes,
             "trace_coverage": list(trace_coverage) if isinstance(trace_coverage, list) else [],
         },
     }
+
+
+def complete_saved_token_usage(records: list[dict], summary_routes: Mapping) -> dict:
+    """Derive missing usage in memory without altering raw provider telemetry."""
+    grouped: dict[str, list[Mapping]] = {}
+    for record in records:
+        evaluation = record["evaluation"]
+        routes = evaluation.get("routes")
+        if not isinstance(routes, Mapping) or evaluation.get("skipped"):
+            continue
+        updated = dict(routes)
+        for name, raw in routes.items():
+            if not isinstance(raw, Mapping):
+                continue
+            runtime = raw.get("runtime")
+            if isinstance(runtime, Mapping) and runtime.get("token_usage") is None:
+                usage = extract_token_usage(runtime)
+                if usage is not None:
+                    updated[name] = {**raw, "runtime": {**runtime, "token_usage": usage.to_dict()}}
+            grouped.setdefault(name, []).append(updated[name])
+        evaluation["routes"] = updated
+    result = dict(summary_routes)
+    for name, rows in grouped.items():
+        saved = result.get(name)
+        saved = saved if isinstance(saved, Mapping) else {}
+        prior = saved.get("token_usage")
+        if "token_usage" not in saved and (usage := summarize_token_usage(rows)) is not None:
+            result[name] = {**saved, "token_usage": usage}
+        elif (
+            isinstance(prior, Mapping)
+            and prior.get("schema_version") == TOKEN_USAGE_SCHEMA
+            and any(
+                key not in prior
+                for key in ("matched_gold_counts", "quality_evidence", "latency_evidence")
+            )
+            and (usage := summarize_token_usage(rows)) is not None
+            and prior.get("queries_with_usage") == usage["queries_with_usage"]
+            and prior.get("completed_queries") == usage["completed_queries"]
+            and all(
+                _mapping(_mapping(prior.get("completed")).get(key)).get("sum")
+                == usage["completed"][key]["sum"]
+                for key in ATOM_FIELDS
+            )
+        ):
+            # Incrementally upgrade old normalized summaries only when their
+            # saved cost cohort agrees; never replace existing measurements.
+            result[name] = {
+                **saved,
+                "token_usage": {
+                    **prior,
+                    **{
+                        key: usage[key]
+                        for key in ("matched_gold_counts", "quality_evidence", "latency_evidence")
+                        if key not in prior
+                    },
+                },
+            }
+    return result
 
 
 def start_evaluation_viewer(path: Path, *, port: int = 8767) -> LiveEvaluationViewer:
