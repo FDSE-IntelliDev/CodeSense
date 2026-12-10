@@ -103,6 +103,14 @@ def test_prompt_documents_hierarchy_relations_and_direction() -> None:
     assert "abstract" in prompt
 
 
+def test_prompt_restricts_file_and_callable_targets_to_explicit_object_requests() -> None:
+    prompt = " ".join(PROMPT.split())
+    assert "Only request file targets when the query asks for files themselves" in prompt
+    assert "Do not infer function/method targets merely because a behavior" in prompt
+    assert "definition locations, module ownership or cross-component consumers" in prompt
+    assert "keep targets []" in prompt
+
+
 def test_understanding_posts_schema_and_returns_a_typed_model() -> None:
     session = FakeSession({"content": json.dumps(valid_payload())})
 
@@ -248,3 +256,10 @@ def test_complete_message_shape_is_consumed_without_loose_brace_extraction() -> 
     understood = QueryUnderstanding(config(), session=session).understand("query", "demo", ())
 
     assert understood is None
+
+
+def test_compiler_prompt_constrains_targets_for_logic_queries():
+    from codesense.llm.compiler import PROMPT
+
+    assert "only when explicitly requested" in PROMPT
+    assert "logic or flow" in PROMPT and "[]" in PROMPT

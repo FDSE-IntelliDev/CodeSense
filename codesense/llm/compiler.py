@@ -33,9 +33,10 @@ from collections.abc import Sequence
 
 from pydantic import ValidationError
 
-from codesense.llm.config import LlmConfig
+from codesense.llm.config import INHERIT_THINKING, LlmConfig, validate_enable_thinking
 from codesense.llm.languages import language_context
 from codesense.llm.schema import QueryUnderstandingResult, query_understanding_response_format
+from codesense.llm.usage import UsageTracker, record_active_openai_usage
 
 __all__ = ["PROMPT", "REPAIR_PROMPT", "QueryUnderstanding"]
 
@@ -72,6 +73,15 @@ Requirements:
 - Targets are hard result kinds. Supported meanings are file, type, class,
   interface, enum, record, function, method, constructor, field, variable, and
   annotation. Use an empty target list when the query does not request a kind.
+  Set targets only when explicitly requested as the returned object type.
+  For logic or flow queries, use [] unless a result kind is explicit. A class
+  mentioned as a search anchor is not automatically a class result target.
+  Do not infer function/method targets merely because a behavior seems implemented
+  by functions or methods; configurations, state and formats may involve types too.
+  Only request file targets when the query asks for files themselves (find/list
+  files satisfying conditions). For definition locations, module ownership or
+  cross-component consumers, keep targets [] unless a returned object kind is
+  explicitly required. Decide from the requested object, not How/Where prefixes.
 - Annotations may name framework annotations absent from the vocabulary.
 - The criterion must be specific and falsifiable for optional result judging.
 """
@@ -100,12 +110,16 @@ class QueryUnderstanding:
         session: object | None = None,
         *,
         max_repairs: int = 1,
+        usage_tracker: UsageTracker | None = None,
+        enable_thinking: object = INHERIT_THINKING,
     ) -> None:
         if max_repairs < 0:
             raise ValueError("max_repairs must be non-negative")
+        self._enable_thinking = validate_enable_thinking(enable_thinking, allow_inherit=True)
         self._config = config
         self._session = session
         self._max_repairs = max_repairs
+        self._usage_tracker = usage_tracker
 
     def understand(
         self,
@@ -128,10 +142,12 @@ class QueryUnderstanding:
             project=project,
             query=query,
             vocab=_format_vocabulary(vocabulary),
-        ) + language_context(languages)
+        ) + language_context(languages, mode="understanding")
         prompt = original_prompt
         for attempt in range(self._max_repairs + 1):
-            message = self._ask(prompt)
+            message = self._ask(
+                prompt, stage="understanding_repair" if attempt else "understanding"
+            )
             if message is None:
                 return None
             if message.get("refusal"):
@@ -157,13 +173,15 @@ class QueryUnderstanding:
                 )
         return None
 
-    def _ask(self, prompt: str) -> dict[str, object] | None:
+    def _ask(self, prompt: str, *, stage: str = "understanding") -> dict[str, object] | None:
         session = self._session
         if session is None:
             import requests
 
             session = requests.Session()
+        attempted = recorded = False
         try:
+            attempted = True
             response = session.post(  # type: ignore[attr-defined]
                 f"{self._config.base_url.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {self._config.api_key}"},
@@ -171,18 +189,29 @@ class QueryUnderstanding:
                     "model": self._config.model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0,
+                    **self._config.thinking_payload("compiler", self._enable_thinking),
                     "response_format": query_understanding_response_format(),
                 },
                 timeout=self._config.timeout,
             )
+            body = response.json()
+            record_active_openai_usage(
+                stage, body.get("usage"), model=self._config.model, tracker=self._usage_tracker
+            )
+            recorded = True
             response.raise_for_status()
-            message = response.json()["choices"][0]["message"]
+            message = body["choices"][0]["message"]
             if not isinstance(message, dict):
                 raise TypeError("response message is not an object")
             return message
-        except Exception:  # noqa: BLE001 -- compilation must degrade, not kill the query
-            _log.exception("compilation request failed")
+        except Exception as exc:  # noqa: BLE001 -- compilation must degrade, not kill the query
+            _log.warning("compilation request failed (%s)", type(exc).__name__)
             return None
+        finally:
+            if attempted and not recorded:
+                record_active_openai_usage(
+                    stage, None, model=self._config.model, tracker=self._usage_tracker
+                )
 
 
 def _format_vocabulary(vocabulary: Sequence[tuple[str, int]]) -> str:

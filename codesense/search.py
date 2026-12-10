@@ -23,29 +23,61 @@ cannot inspect or re-run with one line changed is not much use in research.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import posixpath
 import re
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
+from pathlib import Path
 from typing import Any
 
 from codesense.llm.codegen import CODEGEN_CANDIDATE_LIMIT
-from codesense.llm.schema import QueryUnderstandingResult
+from codesense.llm.schema import QueryUnderstandingResult, RetrievalBrief, TargetKind
+from codesense.llm.usage import track_usage, zero_token_usage
 from codesense.ql.compile.spec import normalise_target
 from codesense.ql.context import EvalContext
-from codesense.ql.frag import Evidence, Frag, UnitHit, Verdict
+from codesense.ql.expansion import (
+    ExpandedPool,
+    ExpansionConfig,
+    expand_candidates,
+    protected_static_select,
+)
+from codesense.ql.frag import Evidence, Frag, Verdict
 from codesense.ql.judge import Judge, JudgeItem, NullJudge
-from codesense.ql.operators import degree, eval_unit, hop, intent, reach, score_of, top
+from codesense.ql.operators import (
+    boost,
+    cohere,
+    degree,
+    eval_unit,
+    hop,
+    intent,
+    low_priority_kind_multipliers,
+    match,
+    rank_score,
+    reach,
+    top,
+)
 from codesense.ql.operators import project as project_frag
+from codesense.ql.operators import score_of as score_of
 from codesense.ql.operators.select import only
+from codesense.ql.operators.unit import _match_name, _match_terms
+from codesense.ql.probe import (
+    ProbeConcept,
+    ProbeConfig,
+    ProbeInput,
+    ProbeReport,
+    ProbeTerm,
+    probe_brief,
+)
 from codesense.ql.satisfiers import AnnotationSatisfier, LexicalSatisfier, ModifierSatisfier
 from codesense.ql.unit import QueryUnit, Term
 
 __all__ = [
     "CODEGEN_ROUTES",
+    "DEFAULT_RERANK_MIN_KEEP",
     "CodegenSupplementation",
     "Hit",
     "IntentFallbackPolicy",
@@ -61,10 +93,43 @@ Progress = Callable[..., None]
 
 CODEGEN_ROUTES = ("codegen", "ultra-codegen")
 ROUTES = ("codegen", "planned", "lexical", "ultra-codegen")
+# A caller-adjustable count floor; it does not guarantee cross-file coverage.
+DEFAULT_RERANK_MIN_KEEP = 10
 
 #: How much vocabulary goes into the prompt. The whole thing does not fit for a
 #: large project, and the tail is mostly typos and one-off locals.
 VOCAB_FOR_PROMPT = 1200
+
+# ASCII boundaries let English file words touch Han text in mixed-language queries.
+_FILE_MENTION = re.compile(r"(?a:\bfiles?\b)|文件", re.IGNORECASE)
+
+
+def _guard_inferred_target(
+    query: str, inferred: tuple[str, ...]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Reject only file hints lacking even a file mention; preserve other kinds."""
+    if "file" in inferred and _FILE_MENTION.search(query) is None:
+        return (
+            tuple(kind for kind in inferred if kind != "file"),
+            ("dropped ungrounded file target (query does not mention files)",),
+        )
+    return inferred, ()
+
+
+def _resolve_understanding_target(
+    query: str,
+    understood: QueryUnderstandingResult | RetrievalBrief,
+    record: dict[str, object],
+    requested: tuple[str, ...] | None,
+) -> tuple[str, ...]:
+    """Audit the runtime contract without mutating the raw understanding result."""
+    if requested is not None:  # An explicit empty target is also authoritative.
+        effective, adjustments = requested, ("overridden by caller explicit target",)
+    else:
+        effective, adjustments = _guard_inferred_target(query, normalise_target(understood.targets))
+    record["effective_targets"] = list(effective)
+    record["target_adjustments"] = list(adjustments)
+    return effective
 
 
 def representative_vocabulary(
@@ -150,7 +215,7 @@ class _CachingJudge:
         }
 
 
-_WORD = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # File output is intentionally recognised only in a few explicit result
 # forms. A broad ``file`` noun match misreads object-position prose such as
@@ -238,10 +303,16 @@ _STOPWORDS = frozenset(
 class _PlannedFailure(RuntimeError):
     """Carry a structured target through planned-route degradation."""
 
-    def __init__(self, target: tuple[str, ...] | None, cause: Exception) -> None:
+    def __init__(
+        self,
+        target: tuple[str, ...] | None,
+        cause: Exception,
+        understanding: dict[str, object] | None = None,
+    ) -> None:
         super().__init__(str(cause))
         self.target = target
         self.cause = cause
+        self.understanding = understanding
 
 
 class _CodegenFailure(RuntimeError):
@@ -308,6 +379,9 @@ class SearchResult:
     elapsed: float = 0.0
     supplementation: CodegenSupplementation | None = None
     understanding: dict[str, object] | None = None
+    runtime: dict[str, object] | None = None
+    rerank: dict[str, object] | None = None
+    pre_rerank_hits: tuple[Hit, ...] = ()
 
     def __len__(self) -> int:
         return len(self.hits)
@@ -329,6 +403,49 @@ class SearchResult:
         return "\n".join(lines)
 
 
+def _with_token_usage(function):
+    """Account for the whole route, including repairs, judging and degradation."""
+
+    @wraps(function)
+    def tracked(*args, **kwargs):
+        defaults = function.__kwdefaults__
+        requested = kwargs.get("route", defaults["route"])
+        judge = kwargs.get("judge", defaults["judge"])
+        llm = kwargs.get("llm", defaults["llm"])
+        started = time.perf_counter()
+        with track_usage() as tracker:
+
+            def runtime(elapsed):
+                usage = (
+                    tracker.snapshot()
+                    if tracker.calls
+                    else (zero_token_usage() if requested == "lexical" and not judge else None)
+                )
+                return (
+                    {
+                        "model_requested": getattr(llm, "model", None),
+                        "usage_available": usage.usage_available,
+                        "search_elapsed_ms": elapsed * 1000,
+                        "token_usage": usage.to_dict(),
+                    }
+                    if usage is not None
+                    else None
+                )
+
+            try:
+                result = function(*args, **kwargs)
+            except Exception as error:
+                # Preserve the original exception type while making paid costs
+                # available to evaluators even if final ranking/materialization fails.
+                error.codesense_runtime = runtime(time.perf_counter() - started)
+                raise
+            result.runtime = runtime(result.elapsed)
+            return result
+
+    return tracked
+
+
+@_with_token_usage
 def search(
     query: str,
     ctx: EvalContext,
@@ -343,6 +460,14 @@ def search(
     target: str | Sequence[str] | None = None,
     trace: bool = True,
     max_codegen_repairs: int = 1,
+    enable_probe: bool = True,
+    probe_config: ProbeConfig | None = None,
+    precomputed_brief: RetrievalBrief | None = None,
+    pool_margin: int = 15,
+    enable_candidate_expansion: bool = True,
+    rerank: bool = False,
+    rerank_min_keep: int = DEFAULT_RERANK_MIN_KEEP,
+    source_root: Path | None = None,
 ) -> SearchResult:
     """Run a query.
 
@@ -360,19 +485,37 @@ def search(
     that require quiet stdout can pass ``trace=False``.
 
     ``max_codegen_repairs`` bounds LLM repair calls after static validation
-    failures. Once execution starts, no repair is attempted.
+    failures and eligible runtime failures. Paid intent executions are never
+    blindly replayed.
+
+    ``enable_probe`` and ``probe_config`` control only ultra-codegen's local
+    index probe. ``precomputed_brief`` skips its first model stage, so paired
+    experiments can reuse an identical typed brief without mutating it.
+
+    ``pool_margin`` keeps extra candidates (`limit + pool_margin`) for Stage 1
+    structural expansion (`enable_candidate_expansion`) and optional Stage 2B
+    LLM snippet reranking (`rerank`, off by default).
 
     """
     if route not in ROUTES:
         raise ValueError(f"route must be one of {ROUTES}, got {route!r}")
-    if route in CODEGEN_ROUTES and (
-        isinstance(limit, bool)
-        or not isinstance(limit, int)
-        or not 0 <= limit <= CODEGEN_CANDIDATE_LIMIT
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError(f"{route} limit must be a non-negative integer")
+    if isinstance(pool_margin, bool) or not isinstance(pool_margin, int) or pool_margin < 0:
+        raise ValueError("pool_margin must be a non-negative integer")
+    if not isinstance(enable_candidate_expansion, bool):
+        raise ValueError("enable_candidate_expansion must be a bool")
+    if not isinstance(rerank, bool):
+        raise ValueError("rerank must be a bool")
+    if (
+        isinstance(rerank_min_keep, bool)
+        or not isinstance(rerank_min_keep, int)
+        or rerank_min_keep < 0
     ):
-        raise ValueError(f"{route} limit must be an integer from 0 to {CODEGEN_CANDIDATE_LIMIT}")
+        raise ValueError("rerank_min_keep must be a non-negative integer")
     if max_codegen_repairs < 0:
         raise ValueError("max_codegen_repairs must be non-negative")
+    pool_limit = limit + pool_margin if limit > 0 else 0
     started = time.perf_counter()
     progress: Progress | None = _write_progress if trace else None
     _notify(
@@ -396,32 +539,28 @@ def search(
         _notify(progress, "route.fallback", route=route, fallback="lexical", reason="no LLM")
         route = "lexical"
 
-    understood = None
+    brief = None
+    probe = None
     understanding_record = None
     route_target_hint = None
     preparation_notes: list[str] = []
     if route == "ultra-codegen":
-        # Preparation changes only this independent route. A failed semantic
-        # extraction still gets one ordinary codegen attempt, not lexical yet.
-        understanding_started = time.perf_counter()
-        try:
-            understood, understanding_record = _understand_query(
-                query,
-                project,
-                vocabulary,
-                llm,
-                progress,
-                route=route,
-                languages=ctx.languages,
-            )
-        except Exception as exc:  # noqa: BLE001 -- isolate the optional first LLM stage
-            understanding_record = {
-                "status": "failed",
-                "elapsed": time.perf_counter() - understanding_started,
-                "result": None,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
-        if understood is None:
+        if not isinstance(enable_probe, bool):
+            raise ValueError("enable_probe must be a bool")
+        if probe_config is not None and not isinstance(probe_config, ProbeConfig):
+            raise TypeError("probe_config must be a ProbeConfig")
+        if precomputed_brief is not None and not isinstance(precomputed_brief, RetrievalBrief):
+            raise TypeError("precomputed_brief must be a RetrievalBrief")
+        brief, understanding_record = _extract_retrieval_brief(
+            query,
+            project,
+            vocabulary,
+            llm,
+            progress,
+            languages=ctx.languages,
+            precomputed=precomputed_brief,
+        )
+        if brief is None:
             reason = str(understanding_record["error"])
             preparation_notes.append(
                 f"ultra-codegen understanding failed ({reason}); fell back to codegen"
@@ -429,7 +568,49 @@ def search(
             _notify(progress, "route.fallback", route=route, fallback="codegen", reason=reason)
             route = "codegen"
         else:
-            route_target_hint = normalise_target(understood.targets)
+            route_target_hint = _resolve_understanding_target(
+                query, brief, understanding_record, requested_target
+            )
+            if route_target_hint != normalise_target(brief.targets):
+                # Runtime kinds expand aliases; the advisory IR uses annotation
+                # for annotation_type. Keep enum values valid for JSON dumping.
+                brief = brief.model_copy(
+                    update={
+                        "targets": [
+                            TargetKind("annotation" if kind == "annotation_type" else kind)
+                            for kind in route_target_hint
+                        ]
+                    }
+                )
+            if enable_probe:
+                _notify(progress, "ultra-codegen.probe.start")
+                probe_started = time.perf_counter()
+                try:
+                    probe = probe_brief(
+                        _to_probe_input(query, brief, route_target_hint), ctx, probe_config
+                    )
+                    understanding_record.update(
+                        probe_status="completed",
+                        probe=probe.to_dict(),
+                        probe_truncated=probe.truncated,
+                    )
+                    _notify(
+                        progress,
+                        "ultra-codegen.probe.done",
+                        zero_hits=probe.zero_hits,
+                        truncated=probe.truncated,
+                    )
+                except Exception as exc:  # noqa: BLE001 -- retain successful Brief on probe failure
+                    probe = None
+                    error = f"{type(exc).__name__}: {exc}"
+                    understanding_record.update(
+                        probe_status="failed", probe_error=error, probe=None
+                    )
+                    preparation_notes.append(
+                        f"ultra-codegen probe failed ({error}); continued Brief-only"
+                    )
+                    _notify(progress, "ultra-codegen.probe.failed", reason=error)
+                understanding_record["probe_elapsed"] = time.perf_counter() - probe_started
 
     # A model hint is not a caller override. In particular, an empty tuple is
     # an explicit model decision which must survive lexical degradation.
@@ -441,12 +622,16 @@ def search(
         "lexical": _lexical,
     }[route]
     if route in CODEGEN_ROUTES:
-        runner = partial(runner, max_repairs=max_codegen_repairs)
-        if understood is not None:
-            runner = partial(runner, understanding=understood)
+        runner = partial(
+            runner,
+            max_repairs=max_codegen_repairs,
+            candidate_limit=max(CODEGEN_CANDIDATE_LIMIT, pool_limit),
+        )
+        if brief is not None:
+            runner = partial(runner, brief=brief, probe=probe)
     _notify(progress, "route.start", route=route)
     try:
-        frag, script, notes, route_target = runner(
+        outcome = runner(
             query,
             ctx,
             project,
@@ -458,6 +643,12 @@ def search(
             limit,
             progress,
         )
+        # Planned alone carries its semantic-stage record. Keep the original
+        # four-field runner contract usable by other routes and older adapters.
+        if len(outcome) == 5:
+            frag, script, notes, route_target, understanding_record = outcome
+        else:
+            frag, script, notes, route_target = outcome
     except _CodegenFailure as exc:
         _log.exception("route %s failed", route)
         _notify(
@@ -487,6 +678,7 @@ def search(
         ]
         route = "lexical"
     except _PlannedFailure as exc:
+        understanding_record = exc.understanding
         _log.exception("route %s failed", route)
         _notify(
             progress,
@@ -537,6 +729,8 @@ def search(
         notes = [f"{route} failed ({type(exc).__name__}: {exc}); fell back to lexical", *notes]
         route = "lexical"
 
+    if understanding_record is not None and understanding_record["status"] == "completed":
+        preparation_notes.extend(understanding_record["target_adjustments"])
     notes = [*preparation_notes, *notes]
     _notify(progress, "route.done", route=route, candidates=len(frag), target=route_target)
 
@@ -567,7 +761,13 @@ def search(
         if isinstance(ctx.judge, NullJudge):
             _notify(progress, "intent.fallback.skip", reason="no semantic judge configured")
         else:
-            decision = _intent_fallback_decision(frag, limit, intent_fallback)
+            decision = _intent_fallback_decision(
+                frag,
+                limit,
+                intent_fallback,
+                ctx=ctx,
+                target=effective_target,
+            )
             if decision.trigger:
                 before_judge = len(frag)
                 cache_hits_before = judge_cache.cache_hits if judge_cache is not None else 0
@@ -587,6 +787,8 @@ def search(
                     notes,
                     reason=decision.reason,
                     max_items=intent_fallback.max_items,
+                    ranking_ctx=ctx,
+                    target=effective_target,
                 )
                 _notify(
                     progress,
@@ -612,8 +814,42 @@ def search(
             "requested target is a lexical approximation; relation semantics were not verified",
         ]
 
-    hits = _rank(frag, limit)
-    supplementation = None
+    expanded: ExpandedPool | None = None
+    expansion_config = ExpansionConfig(pool_margin=pool_margin)
+    # Keep lexical as the unmodified baseline floor: skip both Stage 1 expansion
+    # and Stage 2 static/LLM reranking so it follows the original search flow.
+    if enable_candidate_expansion and route != "lexical" and limit > 0 and len(frag):
+        expanded = expand_candidates(
+            frag,
+            ctx,
+            limit=limit,
+            target=effective_target,
+            config=expansion_config,
+        )
+    if expanded is not None and (expanded.rollup_added_ids or expanded.cluster_added_ids):
+        selected_ids = protected_static_select(
+            expanded,
+            ctx,
+            limit=limit,
+            target=effective_target,
+            config=expansion_config,
+        )
+        hits = _materialise_ordered(
+            expanded.frag,
+            selected_ids,
+            ctx=ctx,
+            target=effective_target,
+            score_overrides=expanded.addition_scores,
+            base_scores=expanded.base_scores,
+        )
+    else:
+        hits = _rank(frag, limit, ctx=ctx, target=effective_target)
+
+    # Fill a starved codegen/ultra-codegen pool (< limit) before optional
+    # Stage 2B rerank so the reranker can both promote recovered backfill hits
+    # and prune backfill noise. Non-starved pools (len(hits) >= limit) skip
+    # lexical work inside _backfill_codegen with attempted=False.
+    supplementation: CodegenSupplementation | None = None
     if route in CODEGEN_ROUTES:
         hits, supplementation, backfill_notes = _backfill_codegen(
             hits,
@@ -627,6 +863,53 @@ def search(
             progress=progress,
         )
         notes = [*notes, *backfill_notes]
+
+    rerank_record: dict[str, object] | None = None
+    pre_rerank_hits: tuple[Hit, ...] = ()
+    if rerank and route != "lexical" and limit > 0 and hits:
+        pre_rerank_hits = tuple(hits)
+        if llm is None:
+            rerank_record = {
+                "enabled": True,
+                "status": "skipped",
+                "elapsed": 0.0,
+                "input_candidates": len(hits),
+                "output_count": len(hits),
+                "dropped_count": 0,
+                "error": "no LLM configured",
+            }
+        else:
+            backfill_ids = (
+                frozenset(supplementation.supplemented_symbol_ids)
+                if supplementation is not None
+                else frozenset()
+            )
+            hits, rerank_record, rerank_notes = _rerank_snippets(
+                query,
+                static_hits=hits,
+                frag=expanded.frag if expanded is not None else frag,
+                expanded=expanded,
+                ctx=ctx,
+                target=effective_target,
+                llm=llm,
+                limit=limit,
+                pool_limit=pool_limit,
+                min_keep=rerank_min_keep,
+                backfill_ids=backfill_ids,
+                source_root=source_root,
+                progress=progress,
+            )
+            notes = [*notes, *rerank_notes]
+
+    rerank_denoised = rerank_record is not None and rerank_record.get("status") in {
+        "completed",
+        "completed_topped_up",
+    }
+    # When rerank actively denoised a non-starved pool, keep supplementation=None
+    # (matching prior semantics and avoiding mismatched primary vs denoised hits).
+    # When backfill actually ran before rerank, retain supplementation for audit.
+    if rerank_denoised and supplementation is not None and not supplementation.attempted:
+        supplementation = None
     elapsed = time.perf_counter() - started
     if ctx.parse_diagnostics:
         files = {item.file for item in ctx.parse_diagnostics}
@@ -649,6 +932,8 @@ def search(
         elapsed=elapsed,
         supplementation=supplementation,
         understanding=understanding_record,
+        rerank=rerank_record,
+        pre_rerank_hits=pre_rerank_hits,
     )
 
 
@@ -690,7 +975,7 @@ def _backfill_codegen(
         }
         additions: list[Hit] = []
         # Rank the complete lexical pool once; duplicates must not consume slots.
-        for hit in _rank(lexical, len(lexical)):
+        for hit in _rank(lexical, len(lexical), ctx=ctx, target=target):
             file_key = posixpath.normpath(hit.file.replace("\\", "/"))
             if hit.symbol_id in seen_ids or (hit.kind == "file" and file_key in seen_files):
                 continue
@@ -811,8 +1096,269 @@ def _returned_target(frag: Frag) -> tuple[str, ...] | None:
     return None
 
 
-def _rank(frag: Frag, limit: int) -> list[Hit]:
-    ordered = sorted(frag.nodes, key=lambda s: (-score_of(frag, s), s))
+def _kind_multipliers(
+    ctx: EvalContext,
+    target: tuple[str, ...] | None,
+) -> Mapping[str, float] | None:
+    """Softly demote local state unless it is part of the requested answer kind."""
+    return low_priority_kind_multipliers(ctx, target)
+
+
+def _ranking_options(ctx: EvalContext | None, target: tuple[str, ...] | None) -> dict[str, Any]:
+    """One policy for script cuts, final ranking and bounded semantic judging."""
+    if ctx is None:
+        return {}
+    return {
+        "dedup_cross_unit": ctx.dedup_cross_unit_terms,
+        "kind_multipliers": _kind_multipliers(ctx, target),
+    }
+
+
+def _materialise_ordered(
+    frag: Frag,
+    ordered_ids: Sequence[int],
+    *,
+    ctx: EvalContext | None = None,
+    target: tuple[str, ...] = (),
+    score_overrides: Mapping[int, float] | None = None,
+    base_scores: Mapping[int, float] | None = None,
+    fallback_hits: Mapping[int, Hit] | None = None,
+) -> list[Hit]:
+    """Build ranked ``Hit`` rows preserving an already protected symbol order."""
+    options = _ranking_options(ctx, target)
+    found: list[Hit] = []
+    for rank, symbol_id in enumerate(ordered_ids, 1):
+        element = frag.nodes.get(symbol_id)
+        if element is None:
+            # Preserve pre-rerank backfilled hits whose symbols live outside ``frag``.
+            if fallback_hits is not None and symbol_id in fallback_hits:
+                found.append(replace(fallback_hits[symbol_id], rank=rank))
+            continue
+        if base_scores is not None and symbol_id in base_scores:
+            score = base_scores[symbol_id]
+        elif score_overrides is not None and symbol_id in score_overrides:
+            score = score_overrides[symbol_id]
+        else:
+            score = rank_score(frag, symbol_id, **options)
+        found.append(
+            Hit(
+                rank=rank,
+                symbol_id=symbol_id,
+                name=element.name,
+                kind=element.kind,
+                file=element.file,
+                line=element.span[0] if element.span else 0,
+                score=round(score, 4),
+                why=_why(frag, symbol_id),
+                container=element.container,
+                qualified_name=element.qualified_name,
+                language=element.language,
+                parse_status=element.parse_status,
+            )
+        )
+    return found
+
+
+def _rerank_snippets(
+    query: str,
+    *,
+    static_hits: Sequence[Hit],
+    frag: Frag,
+    expanded: ExpandedPool | None,
+    ctx: EvalContext,
+    target: tuple[str, ...],
+    llm: Any,
+    limit: int,
+    pool_limit: int,
+    min_keep: int,
+    backfill_ids: frozenset[int] = frozenset(),
+    source_root: Path | None,
+    progress: Progress | None,
+) -> tuple[list[Hit], dict[str, object], list[str]]:
+    """Run Stage 2B listwise LLM snippet reranking with safe static fallback."""
+    from codesense.llm.rerank import RerankCandidate, SnippetReranker
+    from codesense.source.snippets import SnippetReader
+
+    started = time.perf_counter()
+    _notify(progress, "rerank.start", pool_limit=pool_limit)
+    options = _ranking_options(ctx, target)
+    # Build ordered pre-screened pool up to pool_limit: static Top-K first, then
+    # remaining expanded/base candidates sorted by static score.
+    ordered_ids: list[int] = [hit.symbol_id for hit in static_hits]
+    seen = set(ordered_ids)
+    extras = sorted(
+        (
+            (
+                (
+                    expanded.addition_scores[sid]
+                    if expanded is not None and sid in expanded.addition_scores
+                    else rank_score(frag, sid, **options)
+                ),
+                -sid,
+            )
+            for sid in frag.nodes
+            if sid not in seen
+        ),
+        reverse=True,
+    )
+    for _, neg_sid in extras:
+        if len(ordered_ids) >= pool_limit:
+            break
+        sid = -neg_sid
+        ordered_ids.append(sid)
+        seen.add(sid)
+
+    reader = SnippetReader(source_root)
+    rollup_ids = expanded.rollup_added_ids if expanded is not None else frozenset()
+    cluster_ids = expanded.cluster_added_ids if expanded is not None else frozenset()
+    static_by_id = {hit.symbol_id: hit for hit in static_hits}
+    # Batch-fetch Element metadata for pre-rerank backfilled symbols absent from frag.
+    missing_ids = [sid for sid in ordered_ids if sid not in frag.nodes]
+    extra_elements = ctx.symbols.get_many(missing_ids) if missing_ids else {}
+    candidates: list[RerankCandidate] = []
+    for index, sid in enumerate(ordered_ids, 1):
+        element = frag.nodes.get(sid) or extra_elements.get(sid)
+        if element is None:
+            continue
+        start_line = element.span[0] if element.span else 0
+        end_line = element.span[1] if element.span else start_line
+        if sid in backfill_ids:
+            source = "backfill"
+            evidence = static_by_id[sid].why if sid in static_by_id else ""
+        else:
+            source = "rollup" if sid in rollup_ids else "cluster" if sid in cluster_ids else "base"
+            evidence = _why(frag, sid)
+        candidates.append(
+            RerankCandidate(
+                candidate_id=index,
+                symbol_id=sid,
+                static_rank=index,
+                kind=element.kind,
+                name=element.name,
+                file=element.file,
+                line=start_line,
+                end_line=end_line,
+                source=source,
+                evidence=evidence,
+                snippet=reader.read(
+                    element.file,
+                    start_line,
+                    end_line,
+                    signature=element.signature,
+                    doc=element.doc,
+                ),
+            )
+        )
+
+    effective_min_keep = min(min_keep, limit, len(static_hits))
+    input_files = {candidate.file for candidate in candidates if candidate.file}
+
+    def audit(rows, selections=(), topped_up_count=0):
+        """Keep LLM tiers distinct from count-only static supplementation."""
+        output_files = {hit.file for hit in rows if hit.file}
+        returned = {hit.symbol_id for hit in rows}
+        kept_selections = [sel for sel in selections if sel.symbol_id in returned]
+        tiers = {"high": 0, "medium": 0, "low": 0}
+        for selection in kept_selections:
+            tiers[selection.relevance] += 1
+        return {
+            "llm_selected_count": len(kept_selections),
+            "topped_up_count": topped_up_count,
+            "min_keep": effective_min_keep,
+            "tier_counts": tiers,
+            "input_file_count": len(input_files),
+            "output_file_count": len(output_files),
+            "kept_files": sorted(output_files),
+            "dropped_files": sorted(input_files - output_files),
+        }
+
+    outcome = SnippetReranker(llm).rerank(query, candidates, limit=limit)
+    elapsed = time.perf_counter() - started
+    if outcome.status != "completed" or not outcome.selections:
+        record: dict[str, object] = {
+            "enabled": True,
+            "status": outcome.status,
+            "elapsed": elapsed,
+            "input_candidates": len(candidates),
+            "output_count": len(static_hits),
+            "dropped_count": 0,
+            "error": outcome.error,
+            **audit(static_hits),
+        }
+        _notify(progress, "rerank.fallback", reason=outcome.error or outcome.status)
+        return (
+            list(static_hits),
+            record,
+            [f"snippet rerank fell back to static ranking ({outcome.error or outcome.status})"],
+        )
+
+    # Apply minimum safety floor so overly aggressive pruning cannot collapse recall.
+    llm_selections = list(outcome.selections[:limit])
+    selected_ids = [sel.symbol_id for sel in llm_selections]
+    reasons = {sel.symbol_id: f"rerank:{sel.relevance}:{sel.reason}" for sel in llm_selections}
+    topped_up_count = 0
+    status = "completed"
+    if len(selected_ids) < effective_min_keep:
+        picked = set(selected_ids)
+        for hit in static_hits:
+            if len(selected_ids) >= effective_min_keep:
+                break
+            if hit.symbol_id not in picked:
+                selected_ids.append(hit.symbol_id)
+                picked.add(hit.symbol_id)
+                topped_up_count += 1
+        status = "completed_topped_up"
+
+    reranked_hits = _materialise_ordered(
+        frag,
+        selected_ids,
+        ctx=ctx,
+        target=target,
+        score_overrides=expanded.addition_scores if expanded is not None else None,
+        base_scores=expanded.base_scores if expanded is not None else None,
+        fallback_hits=static_by_id,
+    )
+    annotated: list[Hit] = []
+    for hit in reranked_hits:
+        note = reasons.get(hit.symbol_id)
+        if note:
+            why = f"{note} | {hit.why}" if hit.why else note
+            annotated.append(replace(hit, why=why))
+        else:
+            annotated.append(hit)
+
+    dropped = max(0, len(candidates) - len(annotated))
+    record = {
+        "enabled": True,
+        "status": status,
+        "elapsed": elapsed,
+        "input_candidates": len(candidates),
+        "output_count": len(annotated),
+        "dropped_count": dropped,
+        "error": None,
+        **audit(annotated, llm_selections, topped_up_count),
+    }
+    _notify(
+        progress,
+        "rerank.done",
+        status=status,
+        input_candidates=len(candidates),
+        output_count=len(annotated),
+        elapsed=elapsed,
+    )
+    return (
+        annotated,
+        record,
+        [f"snippet rerank ({status}): {len(annotated)}/{len(candidates)} kept in {elapsed:.2f}s"],
+    )
+
+
+def _rank(
+    frag: Frag, limit: int, *, ctx: EvalContext | None = None, target: tuple[str, ...] = ()
+) -> list[Hit]:
+    options = _ranking_options(ctx, target)
+    scores = {sid: rank_score(frag, sid, **options) for sid in frag.nodes}
+    ordered = sorted(frag.nodes, key=lambda s: (-scores[s], s))
     found: list[Hit] = []
     for rank, symbol_id in enumerate(ordered[:limit], 1):
         element = frag.nodes[symbol_id]
@@ -824,7 +1370,7 @@ def _rank(frag: Frag, limit: int) -> list[Hit]:
                 kind=element.kind,
                 file=element.file,
                 line=element.span[0] if element.span else 0,
-                score=round(score_of(frag, symbol_id), 4),
+                score=round(scores[symbol_id], 4),
                 why=_why(frag, symbol_id),
                 container=element.container,
                 qualified_name=element.qualified_name,
@@ -862,6 +1408,9 @@ def _intent_fallback_decision(
     frag: Frag,
     limit: int,
     policy: IntentFallbackPolicy,
+    *,
+    ctx: EvalContext | None = None,
+    target: tuple[str, ...] = (),
 ) -> _IntentFallbackDecision:
     """Use relative tail scores because aggregate QL scores are not probabilities."""
     if len(frag) <= policy.min_candidates:
@@ -876,10 +1425,12 @@ def _intent_fallback_decision(
             f"return window {window_size} < tail size {policy.tail_size}",
         )
 
-    window = top(frag, window_size)
-    ordered = sorted(window.nodes, key=lambda sid: (-score_of(window, sid), sid))
-    highest = score_of(window, ordered[0])
-    tail_scores = [score_of(window, symbol_id) for symbol_id in ordered[-policy.tail_size :]]
+    options = _ranking_options(ctx, target)
+    window = top(frag, window_size, **options)
+    scores = {sid: rank_score(window, sid, **options) for sid in window.nodes}
+    ordered = sorted(window.nodes, key=lambda sid: (-scores[sid], sid))
+    highest = scores[ordered[0]]
+    tail_scores = [scores[symbol_id] for symbol_id in ordered[-policy.tail_size :]]
     ratios = [score / highest if highest > 0.0 else 0.0 for score in tail_scores]
     rendered = ",".join(f"{ratio:.3f}" for ratio in ratios)
     if all(ratio < policy.max_tail_ratio for ratio in ratios):
@@ -901,9 +1452,11 @@ def _judge(
     *,
     reason: str,
     max_items: int,
+    ranking_ctx: EvalContext | None = None,
+    target: tuple[str, ...] = (),
 ) -> tuple[Frag, list[str]]:
     """Judge a bounded head while retaining candidates outside the spend budget."""
-    narrowed = top(frag, max_items)
+    narrowed = top(frag, max_items, **_ranking_options(ranking_ctx, target))
     judged = intent(narrowed, query, ctx, max_items=max_items)
     untouched = frag.induced(
         symbol_id for symbol_id in frag.nodes if symbol_id not in narrowed.nodes
@@ -919,47 +1472,123 @@ def _namespace(
     ctx: EvalContext,
     judge: bool = False,
     progress: Progress | None = None,
+    operator_trace: list[dict[str, object]] | None = None,
+    *,
+    target: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """What a generated script may reach.
 
     `intent` is stubbed out unless judging is on, so a script that calls it
     does not silently spend money during an ordinary search.
     """
+    auto_names: dict[str, int] = {}
+    ranking_options = _ranking_options(ctx, target)
+
+    def script_score(frag: Frag, symbol_id: int, by: str | None = None) -> float:
+        """Preserve positional by calls while reading the shared ranking policy."""
+        return rank_score(frag, symbol_id, by=by, **ranking_options)
+
+    @wraps(match)
+    def script_match(*args: object, **kwargs: object) -> Frag:
+        bound = inspect.signature(match).bind(*args, **kwargs)
+        if not bound.arguments.get("name"):
+            terms = _match_terms(bound.arguments["terms"])
+            base = _match_name(terms)
+            count = auto_names.get(base, 0) + 1
+            auto_names[base] = count
+            bound.arguments["terms"] = terms
+            bound.arguments["name"] = base if count == 1 else f"{base}#{count}"
+        return match(*bound.args, **bound.kwargs)
+
     namespace = {
         "ctx": ctx,
         "eval_unit": eval_unit,
+        "boost": boost,
+        "cohere": cohere,
+        "match": script_match,
         "hop": hop,
         "reach": reach,
         "project": project_frag,
         "degree": degree,
         "only": only,
-        "top": top,
-        "score_of": score_of,
-        "intent": intent if judge else (lambda frag, *a, **k: frag),
+        "top": partial(top, **ranking_options),
+        "score_of": script_score,
+        "intent": intent if judge else _disabled_intent,
         "QueryUnit": QueryUnit,
         "Term": Term,
         "LexicalSatisfier": LexicalSatisfier,
         "AnnotationSatisfier": AnnotationSatisfier,
         "ModifierSatisfier": ModifierSatisfier,
     }
-    for name in ("eval_unit", "hop", "reach", "project", "degree", "only", "top", "intent"):
-        namespace[name] = _traced_operator(name, namespace[name], progress)
+    for name in ("eval_unit", "match", "hop", "reach", "project", "degree", "intent", "cohere"):
+        namespace[name] = _bind_context(namespace[name], ctx)
+    for name in (
+        "eval_unit",
+        "match",
+        "hop",
+        "reach",
+        "project",
+        "degree",
+        "only",
+        "top",
+        "intent",
+        "boost",
+        "cohere",
+    ):
+        namespace[name] = _traced_operator(name, namespace[name], progress, operator_trace)
     return namespace
 
 
-def _traced_operator(name: str, operator: Any, progress: Progress | None) -> Any:
+@wraps(intent)
+def _disabled_intent(frag: Frag, *args: object, **kwargs: object) -> Frag:
+    """No spend when judging is disabled; publish the real operator signature."""
+    return frag
+
+
+def _bind_context(operator: Any, ctx: EvalContext) -> Any:
+    """Inject missing ctx while allowing explicit positional/keyword overrides."""
+    signature = inspect.signature(operator)
+    optional = signature.replace(
+        parameters=[
+            p.replace(default=ctx) if p.name == "ctx" else p for p in signature.parameters.values()
+        ]
+    )
+
+    @wraps(operator)
+    def bound(*args: object, **kwargs: object) -> object:
+        arguments = optional.bind(*args, **kwargs)
+        if "ctx" not in arguments.arguments:
+            arguments.arguments["ctx"] = ctx
+        return operator(*arguments.args, **arguments.kwargs)
+
+    bound.__signature__ = optional
+    return bound
+
+
+def _traced_operator(
+    name: str,
+    operator: Any,
+    progress: Progress | None,
+    operator_trace: list[dict[str, object]] | None = None,
+) -> Any:
     """Wrap generated-script operators without tracing hot per-symbol helpers."""
-    if progress is None:
+    if progress is None and operator_trace is None:
         return operator
 
     @wraps(operator)
     def traced(*args: object, **kwargs: object) -> object:
         inputs = [len(value) for value in (*args, *kwargs.values()) if isinstance(value, Frag)]
+        record = None
+        if operator_trace is not None and len(operator_trace) < 20:
+            record = {"name": name, "inputs": inputs}
+            operator_trace.append(record)
         _notify(progress, "operator.start", name=name, inputs=inputs or "none")
         started = time.perf_counter()
         try:
             result = operator(*args, **kwargs)
         except Exception as exc:
+            if record is not None:
+                record["error"] = f"{type(exc).__name__}: {exc}"
             _notify(
                 progress,
                 "operator.failed",
@@ -968,6 +1597,8 @@ def _traced_operator(name: str, operator: Any, progress: Progress | None) -> Any
                 elapsed=time.perf_counter() - started,
             )
             raise
+        if record is not None:
+            record["actual"] = len(result) if isinstance(result, Frag) else type(result).__name__
         _notify(
             progress,
             "operator.done",
@@ -994,21 +1625,33 @@ def _codegen(
     *,
     max_repairs: int = 1,
     understanding: QueryUnderstandingResult | None = None,
+    brief: RetrievalBrief | None = None,
+    probe: ProbeReport | None = None,
+    candidate_limit: int | None = None,
 ) -> tuple[Frag, str, list[str], tuple[str, ...] | None]:
-    """Repair only static script errors, then execute the valid script once."""
+    """Share one repair budget, with at most one runtime retry and no paid replays."""
     from codesense.llm import ScriptGenerator
     from codesense.ql import ScriptError, run_script
     from codesense.ql.script import normalize_script_contracts, validate_script
 
+    effective_candidate_limit = (
+        candidate_limit if candidate_limit is not None else max(CODEGEN_CANDIDATE_LIMIT, _limit)
+    )
     _notify(progress, "codegen.generate.start", symbols=ctx.symbols.count())
     generated_started = time.perf_counter()
     generator = ScriptGenerator(llm)
     project_name = project or "the project"
     symbols = ctx.symbols.count()
     edges = _edge_estimate(ctx)
-    generation_context = {"understanding": understanding} if understanding is not None else {}
+    generation_context: dict[str, Any] = (
+        {"understanding": understanding} if understanding is not None else {}
+    )
+    if brief is not None:
+        generation_context.update(brief=brief, probe=probe)
     if ctx.languages:
         generation_context["languages"] = ctx.languages
+    if effective_candidate_limit != CODEGEN_CANDIDATE_LIMIT:
+        generation_context["candidate_limit"] = effective_candidate_limit
     source = generator.generate(
         query,
         project_name,
@@ -1026,100 +1669,183 @@ def _codegen(
         lines=source.count("\n") + 1,
         elapsed=time.perf_counter() - generated_started,
     )
-    namespace = _namespace(ctx, judge=judge, progress=progress)
-    # The disabled runtime stub is variadic; validate against the real paid
-    # operator's contract so malformed intent calls are still caught early.
-    validation_namespace = namespace if judge else {**namespace, "intent": intent}
     prior_errors: list[str] = []
+    runtime_repaired = False
     while True:
+        operator_trace: list[dict[str, object]] = []
+        # A new namespace resets script-local auto names and trace state for
+        # every candidate version; static validation always precedes execution.
+        namespace = _namespace(
+            ctx, judge=judge, progress=progress, operator_trace=operator_trace, target=target
+        )
         # Repair the narrow, deterministic singleton-tuple shape before
         # signature validation. This cannot trigger operators or paid intent.
         source = normalize_script_contracts(source)
         _notify(progress, "codegen.validate.start", attempt=attempts)
+        failure = None
+        stage = "static validation"
         try:
-            validate_script(source, validation_namespace)
+            validate_script(source, namespace)
         except ScriptError as exc:
-            diagnostic = str(exc)
-            prior_errors.append(diagnostic)
-            _notify(progress, "codegen.validate.failed", attempt=attempts, reason=diagnostic)
-            if attempts > max_repairs:
-                raise _CodegenFailure(
-                    f"codegen attempts={attempts}: static validation failed: {diagnostic}",
-                    source=source,
-                    diagnostics=prior_errors,
-                ) from exc
-            previous_source = source
-            attempts += 1
-            _notify(progress, "codegen.repair.start", attempt=attempts)
-            try:
-                source = generator.repair(
-                    query,
-                    project_name,
-                    previous_source,
-                    diagnostic,
-                    symbols=symbols,
-                    edges=edges,
-                    judge_enabled=judge,
-                    **generation_context,
-                )
-            except Exception as repair_exc:
-                repair_diagnostic = f"repair failed: {type(repair_exc).__name__}: {repair_exc}"
-                raise _CodegenFailure(
-                    f"codegen attempts={attempts}: {repair_diagnostic}",
-                    source=previous_source,
-                    diagnostics=(*prior_errors, repair_diagnostic),
-                ) from repair_exc
-            if not source:
-                repair_diagnostic = f"repair returned no script after {diagnostic}"
-                raise _CodegenFailure(
-                    f"codegen attempts={attempts}: {repair_diagnostic}",
-                    source=previous_source,
-                    diagnostics=(*prior_errors, repair_diagnostic),
-                ) from exc
-            _notify(progress, "codegen.repair.done", attempt=attempts, lines=source.count("\n") + 1)
+            failure = exc
         else:
             _notify(progress, "codegen.validate.done", attempt=attempts)
-            break
-    _notify(progress, "codegen.execute.start")
-    executed_started = time.perf_counter()
-    try:
-        answer = run_script(source, namespace)
-    except ScriptError as exc:
-        diagnostic = str(exc)
-        raise _CodegenFailure(
-            f"codegen attempts={attempts}: {diagnostic}",
-            source=source,
-            diagnostics=(*prior_errors, diagnostic),
-        ) from exc
-    if not isinstance(answer, Frag):
-        diagnostic = f"the script produced a {type(answer).__name__}, not a Frag"
-        raise _CodegenFailure(
-            f"codegen attempts={attempts}: {diagnostic}",
-            source=source,
-            diagnostics=(*prior_errors, diagnostic),
+            stage = "runtime"
+            _notify(progress, "codegen.execute.start", attempt=attempts)
+            executed_started = time.perf_counter()
+            try:
+                answer = run_script(source, namespace)
+                if not isinstance(answer, Frag):
+                    raise ScriptError(f"the script produced a {type(answer).__name__}, not a Frag")
+                if not answer:
+                    raise ScriptError("generated script returned an empty Frag")
+            except ScriptError as exc:
+                failure = exc
+            else:
+                _notify(
+                    progress,
+                    "codegen.execute.done",
+                    candidates=len(answer),
+                    elapsed=time.perf_counter() - executed_started,
+                )
+                break
+        diagnostic = f"{stage} ({failure.kind}): {failure}"
+        if stage == "runtime":
+            rendered = [
+                f"{i}. {item['name']} inputs={item['inputs']} "
+                + (f"error={item['error']}" if "error" in item else f"actual={item['actual']}")
+                for i, item in enumerate(operator_trace, 1)
+            ]
+            diagnostic += "\nObserved operator calls (first 20):\n" + (
+                "\n".join(rendered) or "none"
+            )
+        prior_errors.append(diagnostic)
+        event = (
+            "codegen.validate.failed" if stage == "static validation" else "codegen.execute.failed"
         )
-    if not answer:
-        diagnostic = "generated script returned an empty Frag"
-        raise _CodegenFailure(
-            f"codegen attempts={attempts}: {diagnostic}",
-            source=source,
-            diagnostics=(*prior_errors, diagnostic),
-        )
-    _notify(
-        progress,
-        "codegen.execute.done",
-        candidates=len(answer),
-        elapsed=time.perf_counter() - executed_started,
-    )
+        _notify(progress, event, attempt=attempts, reason=diagnostic)
+        if attempts > max_repairs or (
+            stage == "runtime" and (judge or failure.kind == "budget" or runtime_repaired)
+        ):
+            raise _CodegenFailure(
+                f"codegen attempts={attempts}: {stage} failed: {diagnostic}",
+                source=source,
+                diagnostics=prior_errors,
+            ) from failure
+        runtime_repaired |= stage == "runtime"
+        previous_source = source
+        attempts += 1
+        _notify(progress, "codegen.repair.start", attempt=attempts, failure_stage=stage)
+        try:
+            source = generator.repair(
+                query,
+                project_name,
+                previous_source,
+                diagnostic,
+                symbols=symbols,
+                edges=edges,
+                judge_enabled=judge,
+                **generation_context,
+            )
+        except Exception as repair_exc:
+            repair_diagnostic = f"repair failed: {type(repair_exc).__name__}: {repair_exc}"
+            raise _CodegenFailure(
+                f"codegen attempts={attempts}: {repair_diagnostic}",
+                source=previous_source,
+                diagnostics=(*prior_errors, repair_diagnostic),
+            ) from repair_exc
+        if not source:
+            repair_diagnostic = f"repair returned no script after {diagnostic}"
+            raise _CodegenFailure(
+                f"codegen attempts={attempts}: {repair_diagnostic}",
+                source=previous_source,
+                diagnostics=(*prior_errors, repair_diagnostic),
+            ) from failure
+        _notify(progress, "codegen.repair.done", attempt=attempts, lines=source.count("\n") + 1)
+    returned_target = target if target is not None else _returned_target(answer)
     return (
-        top(answer, CODEGEN_CANDIDATE_LIMIT),
+        top(answer, effective_candidate_limit, **_ranking_options(ctx, returned_target)),
         source,
         [
             f"{source.count(chr(10)) + 1}-line generated script; codegen attempts={attempts}",
-            *(f"repaired static error: {error}" for error in prior_errors),
+            *(
+                f"repaired {'static' if error.startswith('static') else 'runtime'} error: {error}"
+                for error in prior_errors
+            ),
         ],
-        target if target is not None else _returned_target(answer),
+        returned_target,
     )
+
+
+def _to_probe_input(query: str, brief: RetrievalBrief, target: tuple[str, ...]) -> ProbeInput:
+    """Cross the LLM/QL boundary with standard-library-only contracts."""
+    return ProbeInput(
+        query,
+        tuple(
+            ProbeConcept(
+                concept.name,
+                concept.role.value,
+                tuple(ProbeTerm(t.value, t.weight, t.source.value) for t in concept.terms),
+            )
+            for concept in brief.concepts
+        ),
+        target,
+    )
+
+
+def _extract_retrieval_brief(
+    query: str,
+    project: str,
+    vocabulary: Sequence[tuple[str, int]],
+    llm: Any,
+    progress: Progress | None,
+    *,
+    languages: Sequence[str] = (),
+    precomputed: RetrievalBrief | None = None,
+) -> tuple[RetrievalBrief | None, dict[str, object]]:
+    """Keep extraction, probing and model-generation failures independently auditable."""
+    from codesense.llm import RetrievalBriefExtractor
+
+    started = time.perf_counter()
+    _notify(progress, "ultra-codegen.brief.start", precomputed=precomputed is not None)
+    error = None
+    brief = precomputed
+    attempts = 0
+    repair_diagnostics: list[str] = []
+    try:
+        if brief is None:
+            language_options = {"languages": languages} if languages else {}
+            extractor = RetrievalBriefExtractor(llm)
+            brief = extractor.extract(
+                query,
+                project or "the project",
+                list(vocabulary[:VOCAB_FOR_PROMPT]),
+                **language_options,
+            )
+            attempts = extractor.last_attempts
+            repair_diagnostics = list(extractor.last_repair_diagnostics)
+            if brief is None:
+                error = extractor.last_error or "retrieval brief returned no usable result"
+    except Exception as exc:  # noqa: BLE001 -- optional stage cannot break ordinary codegen
+        brief, error = None, f"{type(exc).__name__}: {exc}"
+    elapsed = 0.0 if precomputed is not None else time.perf_counter() - started
+    record = {
+        "schema": "retrieval_brief:1",
+        "status": "completed" if brief is not None else "failed",
+        "elapsed": elapsed,
+        "brief_attempts": attempts,
+        "brief_repair_diagnostics": repair_diagnostics,
+        "result": brief.model_dump(mode="json") if brief is not None else None,
+        "probe_status": "skipped",
+        "probe_elapsed": 0.0,
+        "probe_truncated": False,
+        "probe_error": None,
+        "probe": None,
+        "error": error,
+        "source": "precomputed" if precomputed is not None else "model",
+    }
+    _notify(progress, "ultra-codegen.brief.done", status=record["status"], elapsed=elapsed)
+    return brief, record
 
 
 def _understand_query(
@@ -1174,24 +1900,38 @@ def _planned(
     judge: bool,
     limit: int,
     progress: Progress | None,
-) -> tuple[Frag, str, list[str], tuple[str, ...] | None]:
+) -> tuple[Frag, str, list[str], tuple[str, ...] | None, dict[str, object]]:
     """Model proposes, statistics validate, the planner orders."""
     from codesense.llm import EndpointKind
     from codesense.ql.compile import ResultRelation, build_spec, plan, to_script
     from codesense.ql.term_resolution import TermResolver
 
-    understood, _ = _understand_query(
-        query, project, vocabulary, llm, progress, route="planned", languages=ctx.languages
-    )
+    started = time.perf_counter()
+    try:
+        understood, understanding_record = _understand_query(
+            query, project, vocabulary, llm, progress, route="planned", languages=ctx.languages
+        )
+    except Exception as exc:
+        record = {
+            "status": "failed",
+            "elapsed": time.perf_counter() - started,
+            "result": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+        raise _PlannedFailure(target, exc, record) from exc
     if understood is None:
-        raise RuntimeError("the model could not interpret the query")
+        raise _PlannedFailure(
+            target, RuntimeError("the model could not interpret the query"), understanding_record
+        )
     # Structured output always makes this decision explicitly. An empty list
     # suppresses the weaker query-text heuristic unless the caller overrides it.
-    route_target = target if target_was_explicit else normalise_target(understood.targets)
+    route_target = _resolve_understanding_target(
+        query, understood, understanding_record, target if target_was_explicit else None
+    )
     try:
         terms = tuple(
             Term(
-                value=item.value.casefold(),
+                value=item.value,
                 source=item.source.value,
                 weight=item.weight,
                 reason=item.reason,
@@ -1199,9 +1939,7 @@ def _planned(
             for unit in understood.units
             for item in unit.terms
         )
-        groups = {
-            unit.name: [item.value.casefold() for item in unit.terms] for unit in understood.units
-        }
+        groups = {unit.name: [item.value for item in unit.terms] for unit in understood.units}
         relations: list[tuple[str, str, tuple[str, ...]]] = []
         result_relation: ResultRelation | None = None
         for relation in understood.relations:
@@ -1257,9 +1995,10 @@ def _planned(
             to_script(execution, spec),
             [*validation_notes, *execution.reasoning],
             route_target,
+            understanding_record,
         )
     except Exception as exc:
-        raise _PlannedFailure(route_target, exc) from exc
+        raise _PlannedFailure(route_target, exc, understanding_record) from exc
 
 
 def _lexical(
@@ -1331,13 +2070,20 @@ def _query_terms(query: str, ctx: EvalContext) -> list[str]:
     something the project uses. Dropping the rest keeps the unit from carrying
     terms that can only ever contribute zero.
     """
+    from codesense.ql.term_resolution import TermResolver
+
     found: list[str] = []
+    seen: set[str] = set()
+    resolver = TermResolver(ctx)
     for raw in _WORD.findall(query):
-        word = raw.lower()
-        if word in found or len(word) < 2 or word in _STOPWORDS:
+        word = raw.casefold()
+        if word in seen or len(word) < 2 or word in _STOPWORDS:
             continue
-        if ctx.postings.term_info(word) is not None or ctx.expansion.expand(word):
-            found.append(word)
+        # Preserve camel/underscore boundaries until the shared resolver has
+        # attempted exact, affix and subtoken lookup. Folding here loses them.
+        if resolver.symbol_ids(raw):
+            seen.add(word)
+            found.append(raw)
     return found
 
 
@@ -1345,7 +2091,7 @@ def _cohere(
     frag: Frag,
     ctx: EvalContext,
     seeds: int = 20,
-    boost: float = 0.6,
+    boost: float | None = None,
     *,
     progress: Progress | None = None,
 ) -> Frag:
@@ -1356,39 +2102,12 @@ def _cohere(
     increment is evidence rather than temporary ordering so the final rank,
     displayed score and explanation all observe the same boost.
     """
-    traced_top = _traced_operator("top", top, progress)
-    traced_reach = _traced_operator("reach", reach, progress)
-    seeds_frag = traced_top(frag, seeds)
-    near = traced_reach(
-        seeds_frag,
+    return cohere(
+        frag,
         ctx,
-        edge=["calls", "contains"],
-        direction="any",
-        hops=(1, 2),
-    )
-    boosted = set(near.nodes) & set(frag.nodes)
-    if not boosted:
-        return frag
-
-    # Persist the multiplier as structural evidence. `score_of` sums scores
-    # across units, so adding `base * boost` makes the final score exactly
-    # `base * (1 + boost)` while preserving every original lexical reason.
-    evidence = dict(frag.evidence)
-    for symbol_id in boosted:
-        structural = UnitHit(
-            unit="coherence",
-            signal="structural",
-            detail=f"within 1-2 calls/contains hops of a top-{seeds} hit",
-            field="graph",
-            score=score_of(frag, symbol_id) * boost,
-        )
-        evidence[symbol_id] = frag.evidence_for(symbol_id).merge(Evidence(unit_hits=(structural,)))
-
-    return Frag(
-        nodes=frag.nodes,
-        edges=frag.edges,
-        evidence=evidence,
-        witnesses=frag.witnesses,
+        seeds=seeds,
+        boost=boost,
+        _trace=lambda name, operator: _traced_operator(name, operator, progress),
     )
 
 

@@ -21,6 +21,51 @@ from codesense.cli import INDEX_DIR, _parser, find_index, main
 from tests.unit.test_search import make_searchable_index
 
 
+@pytest.mark.parametrize(
+    "extra,expected",
+    [
+        ([], (None, None, 10)),
+        (
+            ["--rerank-thinking", "off", "--codegen-thinking", "on", "--rerank-min-keep", "5"],
+            (False, True, 5),
+        ),
+    ],
+)
+def test_query_cli_parses_per_stage_thinking_flags_and_rerank_min_keep(
+    tmp_path, monkeypatch, extra, expected
+):
+    from codesense.project import Project
+    from codesense.search import SearchResult
+
+    captured = {}
+
+    class Opened:
+        def search(self, query, **kwargs):
+            captured.update(kwargs)
+            return SearchResult(query)
+
+        def describe(self):
+            return "demo"
+
+    def opened(*args, **kwargs):
+        captured["llm"] = kwargs["llm"]
+        return Opened()
+
+    monkeypatch.setenv("CODESENSE_API_KEY", "test")
+    monkeypatch.setattr(Project, "open", opened)
+    assert main(["query", "q", "--index", str(tmp_path), *extra]) == 1
+    config = captured["llm"]
+    assert (
+        config.rerank_enable_thinking,
+        config.codegen_enable_thinking,
+        captured["rerank_min_keep"],
+    ) == expected
+    assert all(
+        getattr(config, f"{stage}_enable_thinking") is None
+        for stage in ("brief", "compiler", "judge")
+    )
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """A directory holding a saved index, plus a nested path to search from.

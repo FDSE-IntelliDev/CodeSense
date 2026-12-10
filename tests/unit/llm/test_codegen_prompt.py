@@ -21,9 +21,119 @@ from codesense.search import _namespace
 from tests.unit.test_search import planned_understanding
 
 
+def test_plain_codegen_prompt_is_unchanged_without_brief_or_probe():
+    import hashlib
+
+    from codesense.llm.codegen import _generation_prompt
+
+    prompt = _generation_prompt(
+        "Find cache consumers",
+        "demo",
+        symbols=1000,
+        edges=300,
+        judge_enabled=False,
+        languages=("python",),
+        brief=None,
+        probe=None,
+    )
+    assert (
+        hashlib.sha256(prompt.encode()).hexdigest()
+        == "bb3c2b4f7a10ebea0e6db789cfff198a816a9d7fe9d9cde277891f3e0b43e143"
+    )
+
+
+@pytest.mark.parametrize("with_probe", [False, True])
+def test_generation_and_repair_prompts_include_brief_and_probe_evidence(monkeypatch, with_probe):
+    from codesense.llm.schema import RetrievalBrief
+    from codesense.ql.probe import probe_brief
+    from tests.unit.llm.test_brief import brief_payload
+    from tests.unit.ql.test_probe import context, probe_input
+
+    brief = RetrievalBrief.model_validate(brief_payload())
+    probe = probe_brief(probe_input("cache"), context()) if with_probe else None
+    prompts = []
+    monkeypatch.setattr(
+        ScriptGenerator,
+        "_ask",
+        lambda self, prompt, **kwargs: prompts.append(prompt) or "answer=Frag()",
+    )
+    generator = ScriptGenerator(LlmConfig(api_key="test"))
+    generator.generate("find consumers", "demo", symbols=1000, edges=300, brief=brief, probe=probe)
+    generator.repair(
+        "find consumers",
+        "demo",
+        "answer=bad()",
+        "missing ctx",
+        symbols=1000,
+        edges=300,
+        brief=brief,
+        probe=probe,
+    )
+    assert prompts[0] in prompts[1]
+    for prompt in prompts:
+        assert "Retrieval Brief" in prompt and '"role": "core"' in prompt
+        assert "callers/consumers can be core" in prompt
+        assert "missing edges do not imply" in prompt
+        if probe:
+            assert probe.render_for_prompt() in prompt
+
+
+def test_operator_spec_clarifies_boost_cohere_and_file_filter_contracts(monkeypatch):
+    prompts = []
+    monkeypatch.setattr(
+        ScriptGenerator, "_ask", lambda self, prompt, **kwargs: prompts.append(prompt)
+    )
+    ScriptGenerator(LlmConfig(api_key="test")).generate(
+        "find cache handling", "demo", symbols=10, edges=5, languages=("python",)
+    )
+    prompt = " ".join(prompts[0].split())
+    assert "boost and cohere only reweight existing candidates" in prompt
+    assert "neither adds missing nodes" in prompt
+    assert 'file=("pkg/a/*", "pkg/b/*")' in prompt
+    assert "does not support |" in prompt
+    assert "Do not turn component or feature topics into file path filters" in prompt
+
+
+def test_codegen_prompt_teaches_broad_base_and_restrained_kind_filtering(monkeypatch):
+    prompts = []
+    monkeypatch.setattr(
+        ScriptGenerator, "_ask", lambda self, prompt, **kwargs: prompts.append(prompt)
+    )
+    ScriptGenerator(LlmConfig(api_key="test")).generate(
+        "find cache handling", "demo", symbols=10, edges=5
+    )
+    prompt = " ".join(prompts[0].split())
+    assert "weighted match mapping or | union" in prompt
+    assert "Do not default to only(kind=...)" in prompt
+    assert 'only(candidates, kind=("callable", "type"))' in prompt
+    assert '"cache": 1.0' in prompt
+    assert "cohere(producer | consumer)" in prompt
+    assert "project to the requested result endpoint" in prompt
+
+
+def test_ultra_codegen_prompt_advises_union_for_coequal_units(monkeypatch):
+    prompts = []
+    monkeypatch.setattr(
+        ScriptGenerator, "_ask", lambda self, prompt, **kwargs: prompts.append(prompt)
+    )
+    understood = planned_understanding()
+    generator = ScriptGenerator(LlmConfig(api_key="test"))
+    generator.generate("alloc", "demo", symbols=10, edges=5, understanding=understood)
+    generator.repair(
+        "alloc", "demo", "bad", "missing ctx", symbols=10, edges=5, understanding=understood
+    )
+    for prompt in prompts:
+        assert "coequal core units without explicit relations" in prompt
+        assert "combine them with | before boost" in prompt
+        context, _ = json.JSONDecoder().raw_decode(prompt.split("```json\n", 1)[1])
+        assert context == understood.model_dump(mode="json")
+
+
 def test_plain_codegen_prompt_is_unchanged_with_optional_context(monkeypatch):
     prompts = []
-    monkeypatch.setattr(ScriptGenerator, "_ask", lambda self, prompt: prompts.append(prompt))
+    monkeypatch.setattr(
+        ScriptGenerator, "_ask", lambda self, prompt, **kwargs: prompts.append(prompt)
+    )
     generator = ScriptGenerator(LlmConfig(api_key="test"))
     generator.generate("alloc", "demo", symbols=1234, edges=20, understanding=None)
     generator.repair(
@@ -46,7 +156,9 @@ def test_plain_codegen_prompt_is_unchanged_with_optional_context(monkeypatch):
 
 def test_understanding_is_json_context_in_generate_and_repair(monkeypatch):
     prompts = []
-    monkeypatch.setattr(ScriptGenerator, "_ask", lambda self, prompt: prompts.append(prompt))
+    monkeypatch.setattr(
+        ScriptGenerator, "_ask", lambda self, prompt, **kwargs: prompts.append(prompt)
+    )
     payload = planned_understanding(target="file").model_dump(mode="json")
     payload["units"][0]["concept"] = '分页 "请求"\n内容'
     payload["units"][0]["terms"] = [
@@ -100,7 +212,9 @@ def test_understanding_is_json_context_in_generate_and_repair(monkeypatch):
 
 def test_codegen_generation_and_repair_always_request_top_twenty(monkeypatch) -> None:
     prompts = []
-    monkeypatch.setattr(ScriptGenerator, "_ask", lambda self, prompt: prompts.append(prompt))
+    monkeypatch.setattr(
+        ScriptGenerator, "_ask", lambda self, prompt, **kwargs: prompts.append(prompt)
+    )
     generator = ScriptGenerator(LlmConfig(api_key="test"))
     generator.generate("alloc", "demo", symbols=30, edges=0)
     generator.repair("alloc", "demo", "bad", "missing ctx", symbols=30, edges=0)
@@ -124,7 +238,7 @@ def test_codegen_prompt_receives_the_runtime_judging_capability(
     monkeypatch.setattr(
         ScriptGenerator,
         "_ask",
-        lambda self, prompt: prompts.append(prompt) or "answer = top(frag, 20)",
+        lambda self, prompt, **kwargs: prompts.append(prompt) or "answer = top(frag, 20)",
     )
     generator = ScriptGenerator(LlmConfig(api_key="test"))
 
@@ -148,7 +262,7 @@ def test_codegen_prompt_does_not_receive_the_project_vocabulary(
     monkeypatch.setattr(
         ScriptGenerator,
         "_ask",
-        lambda self, prompt: prompts.append(prompt) or "answer = top(frag, 20)",
+        lambda self, prompt, **kwargs: prompts.append(prompt) or "answer = top(frag, 20)",
     )
 
     ScriptGenerator(LlmConfig(api_key="test")).generate(
@@ -198,7 +312,7 @@ def test_repair_prompt_includes_script_and_compact_diagnostic(
     monkeypatch.setattr(
         ScriptGenerator,
         "_ask",
-        lambda self, prompt: (
+        lambda self, prompt, **kwargs: (
             prompts.append(prompt) or "```python\nanswer = eval_unit(unit, ctx)\n```"
         ),
     )
@@ -235,3 +349,34 @@ def test_project_is_available_to_safe_generated_scripts() -> None:
     result = run_script(script, _namespace(ctx))
 
     assert result.nodes == {}
+
+
+def test_operator_spec_documents_match_and_exact_constructor_signatures():
+    from codesense.llm.codegen import OPERATOR_SPEC
+
+    assert "match(terms" in OPERATOR_SPEC
+    assert 'Term(value, source="literal", weight=1.0' in OPERATOR_SPEC
+    assert "AnnotationSatisfier(units=" in OPERATOR_SPEC
+    assert "ModifierSatisfier(modifiers=" in OPERATOR_SPEC
+    assert "no exact=" in OPERATOR_SPEC
+
+
+def test_codegen_prompt_guards_generic_verbs_and_independent_core_subjects(monkeypatch):
+    from codesense.llm.schema import RetrievalBrief
+    from tests.unit.llm.test_brief import brief_payload
+
+    prompts: list[str] = []
+    monkeypatch.setattr(
+        ScriptGenerator, "_ask", lambda self, prompt, **kwargs: prompts.append(prompt)
+    )
+    brief = RetrievalBrief.model_validate(brief_payload())
+    ScriptGenerator(LlmConfig(api_key="test")).generate(
+        "find callers", "demo", symbols=10, edges=5, brief=brief
+    )
+    prompt = " ".join(prompts[0].split())
+    assert "use generic action verbs" in prompt
+    assert "auxiliary scoring signals" in prompt
+    assert "Explicit code identifiers or the sole concept asked by the query are exempt" in prompt
+    assert "never place an independent returned subject solely inside a boost branch" in prompt
+    assert "only when the query asks for the callee's own code as well" in prompt
+    assert "boost(base, reach(context," not in prompt

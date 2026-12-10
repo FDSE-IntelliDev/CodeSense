@@ -16,7 +16,8 @@ import logging
 import re
 from collections.abc import Sequence
 
-from codesense.llm.config import LlmConfig
+from codesense.llm.config import INHERIT_THINKING, LlmConfig, validate_enable_thinking
+from codesense.llm.usage import UsageTracker, record_active_openai_usage
 from codesense.ql.frag import Verdict
 from codesense.ql.judge import UNSURE, Judge, JudgeItem
 
@@ -53,9 +54,18 @@ class OpenAICompatibleJudge(Judge):
     ``session`` is injectable, so tests can pass a fake and need no network.
     """
 
-    def __init__(self, config: LlmConfig, session: object | None = None) -> None:
+    def __init__(
+        self,
+        config: LlmConfig,
+        session: object | None = None,
+        *,
+        usage_tracker: UsageTracker | None = None,
+        enable_thinking: object = INHERIT_THINKING,
+    ) -> None:
+        self._enable_thinking = validate_enable_thinking(enable_thinking, allow_inherit=True)
         self._config = config
         self._session = session
+        self._usage_tracker = usage_tracker
 
     def judge(self, concept: str, items: Sequence[JudgeItem]) -> dict[int, Verdict]:
         if not items:
@@ -67,7 +77,9 @@ class OpenAICompatibleJudge(Judge):
 
     def _ask(self, prompt: str) -> str | None:
         session = self._session or _default_session()
+        attempted = recorded = False
         try:
+            attempted = True
             response = session.post(  # type: ignore[attr-defined]
                 f"{self._config.base_url.rstrip('/')}/chat/completions",
                 headers={"Authorization": f"Bearer {self._config.api_key}"},
@@ -75,16 +87,27 @@ class OpenAICompatibleJudge(Judge):
                     "model": self._config.model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0,
+                    **self._config.thinking_payload("judge", self._enable_thinking),
                 },
                 timeout=self._config.timeout,
             )
+            body = response.json()
+            record_active_openai_usage(
+                "judge", body.get("usage"), model=self._config.model, tracker=self._usage_tracker
+            )
+            recorded = True
             response.raise_for_status()
-            return str(response.json()["choices"][0]["message"]["content"])
-        except Exception:  # noqa: BLE001 -- judging must degrade; intent decides how
+            return str(body["choices"][0]["message"]["content"])
+        except Exception as exc:  # noqa: BLE001 -- judging must degrade; intent decides how
             # Do not put the exception text in the log body: the headers carry
             # the key and some libraries copy them into the exception.
-            _log.exception("judge request failed")
+            _log.warning("judge request failed (%s)", type(exc).__name__)
             return None
+        finally:
+            if attempted and not recorded:
+                record_active_openai_usage(
+                    "judge", None, model=self._config.model, tracker=self._usage_tracker
+                )
 
 
 def _default_session() -> object:

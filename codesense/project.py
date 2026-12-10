@@ -270,6 +270,8 @@ class Project:
         **kwargs: Any,
     ) -> SearchResult:
         """Run a query, printing stage progress unless ``trace=False``."""
+        if "source_root" not in kwargs and self.index.meta.root:
+            kwargs["source_root"] = Path(self.index.meta.root)
         result = search(
             query,
             self.context,

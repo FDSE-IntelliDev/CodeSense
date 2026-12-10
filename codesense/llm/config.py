@@ -17,9 +17,32 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, Literal
 
-__all__ = ["DEFAULT_BASE_URL", "DEFAULT_MODEL", "LlmConfig"]
+__all__ = [
+    "DEFAULT_BASE_URL",
+    "DEFAULT_MODEL",
+    "LlmConfig",
+    "ThinkingStage",
+    "INHERIT_THINKING",
+    "validate_enable_thinking",
+]
+
+ThinkingStage = Literal["brief", "codegen", "compiler", "judge", "rerank"]
+_THINKING_STAGES = ("brief", "codegen", "compiler", "judge", "rerank")
+INHERIT_THINKING: Final[object] = object()
+
+
+def validate_enable_thinking(
+    value: object, *, name: str = "enable_thinking", allow_inherit: bool = False
+) -> bool | None | object:
+    """Reject implicit coercions; an omitted override differs from explicit None."""
+    if allow_inherit and value is INHERIT_THINKING:
+        return value
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError(f"{name} must be a bool or None, got {type(value).__name__}")
+
 
 #: dashscope's OpenAI-compatible endpoint. Change here or override in config
 #: to switch provider.
@@ -39,6 +62,11 @@ class LlmConfig:
     base_url: str = DEFAULT_BASE_URL
     model: str = DEFAULT_MODEL
     timeout: float = 60.0
+    brief_enable_thinking: bool | None = None
+    codegen_enable_thinking: bool | None = None
+    compiler_enable_thinking: bool | None = None
+    judge_enable_thinking: bool | None = None
+    rerank_enable_thinking: bool | None = None
 
     def __post_init__(self) -> None:
         if not self.api_key:
@@ -46,6 +74,24 @@ class LlmConfig:
                 f"no API key; set the {ENV_API_KEY} environment variable, "
                 "or put LLM.api-key in the untracked config.yml."
             )
+        for stage in _THINKING_STAGES:
+            field = f"{stage}_enable_thinking"
+            validate_enable_thinking(getattr(self, field), name=field)
+
+    def enable_thinking_for(self, stage: ThinkingStage) -> bool | None:
+        """Resolve a validated module stage, independent from usage stage names."""
+        if stage not in _THINKING_STAGES:
+            raise ValueError(f"unknown thinking stage: {stage!r}")
+        return getattr(self, f"{stage}_enable_thinking")
+
+    def thinking_payload(
+        self, stage: ThinkingStage, override: object = INHERIT_THINKING
+    ) -> dict[str, bool]:
+        """Leave provider defaults untouched when the effective value is None."""
+        configured = self.enable_thinking_for(stage)
+        validate_enable_thinking(override, allow_inherit=True)
+        value = configured if override is INHERIT_THINKING else override
+        return {} if value is None else {"enable_thinking": value}
 
     @classmethod
     def load(cls, *, secrets_file: Path | str = "config.yml", **params: Any) -> LlmConfig:

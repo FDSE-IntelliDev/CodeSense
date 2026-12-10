@@ -157,6 +157,10 @@ def _query(args: argparse.Namespace) -> int:
         limit=args.limit,
         judge=args.judge,
         max_codegen_repairs=args.codegen_repairs,
+        pool_margin=args.pool_margin,
+        enable_candidate_expansion=not args.no_candidate_expansion,
+        rerank=args.rerank,
+        rerank_min_keep=args.rerank_min_keep,
     )
 
     if args.script:
@@ -218,6 +222,11 @@ def _info(args: argparse.Namespace) -> int:
 # -- wiring ------------------------------------------------------------------
 
 
+def _parse_thinking_mode(value: str) -> bool | None:
+    """CLI auto preserves the provider default instead of sending a field."""
+    return {"auto": None, "on": True, "off": False}[value]
+
+
 def _llm(args: argparse.Namespace):  # type: ignore[no-untyped-def]
     """Build an LLM config, or None.
 
@@ -231,7 +240,16 @@ def _llm(args: argparse.Namespace):  # type: ignore[no-untyped-def]
     base_url = args.base_url or os.environ.get(ENV_BASE_URL) or DEFAULT_BASE_URL
     model = args.model or os.environ.get(ENV_MODEL) or DEFAULT_MODEL
     try:
-        return LlmConfig.load(base_url=base_url, model=model)
+        return LlmConfig.load(
+            base_url=base_url,
+            model=model,
+            **{
+                f"{stage}_enable_thinking": _parse_thinking_mode(
+                    getattr(args, f"{stage}_thinking", "auto")
+                )
+                for stage in ("brief", "codegen", "compiler", "judge", "rerank")
+            },
+        )
     except ValueError as exc:
         print(f"note: {exc}\n      falling back to the lexical route\n", file=sys.stderr)
         return None
@@ -328,6 +346,39 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     query.add_argument("-n", "--limit", type=int, default=20, help="how many results")
+    query.add_argument(
+        "--pool-margin",
+        type=int,
+        default=15,
+        metavar="N",
+        help="extra candidates retained beyond --limit for expansion and rerank (default: 15)",
+    )
+    query.add_argument(
+        "--no-candidate-expansion",
+        action="store_true",
+        help="disable zero-LLM Stage 1 expansion (owner class roll-up + main-file cluster)",
+    )
+    query.add_argument(
+        "--rerank",
+        action="store_true",
+        help="enable single-call LLM snippet reranking over the expanded pool (default: off)",
+    )
+    from codesense.search import DEFAULT_RERANK_MIN_KEEP
+
+    query.add_argument(
+        "--rerank-min-keep",
+        type=int,
+        default=DEFAULT_RERANK_MIN_KEEP,
+        metavar="N",
+        help="rerank count floor; 0 disables it (default: 10)",
+    )
+    for stage in ("brief", "codegen", "compiler", "judge", "rerank"):
+        query.add_argument(
+            f"--{stage}-thinking",
+            choices=("auto", "on", "off"),
+            default="auto",
+            help=f"{stage} thinking mode; auto leaves provider defaults unchanged",
+        )
     query.add_argument(
         "--codegen-repairs",
         type=int,
