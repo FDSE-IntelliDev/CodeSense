@@ -53,6 +53,7 @@ config.yml
 /evaluation/codegraph/projects/
 /evaluation/codegraph/.metadata/
 /evaluation/codegraph/outputs/
+/evaluation/codegraph/.aligned_sources/
 
 # Independent Claude source snapshots and ephemeral evaluation evidence.
 /evaluation/claude/projects/

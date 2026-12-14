@@ -7,13 +7,14 @@ import sys
 from pathlib import Path
 
 # Edit only this block for a run; relative data paths are repository-relative.
-BENCHMARK = "outputs/taskflow_python/codesense-task-query-1204.jsonl"
+# BENCHMARK = "outputs/taskflow_python/codesense-task-query-1204.jsonl"
+BENCHMARK = "outputs/locbench/locbench_v1_benchmark_raw.jsonl"
 BASE_URL = "https://dashscope.aliyuncs.com/apps/anthropic"
 MODEL = "qwen3.7-plus"
 CLAUDE_BIN = "claude"
 CLAUDE_VERSION = "2.1.289"
 PROJECTS_DIR = "evaluation/claude/projects"
-OUTPUT = "evaluation/claude/outputs/claude-evaluation-taskflow-turn50-1208.json"
+OUTPUT = "evaluation/claude/outputs/claude-evaluation-locbench_raw-qwen37-turn50-1211.json"
 QUERY_TIMEOUT = 300.0
 PREPARE_TIMEOUT = 1800.0
 LOCK_TIMEOUT = 30.0

@@ -338,3 +338,52 @@ def test_runner_rejects_mismatched_project_manager_test_scope_and_records_policy
             query_limit=0,
             include_test_files=False,
         )
+
+
+@pytest.mark.parametrize("line", [2, 3])
+def test_python_hit_identity(tmp_path, monkeypatch, line):
+    from dataclasses import replace
+
+    from evaluation.claude.models import ClaudeHit
+
+    runner, benchmark, output, rows = setup_runner(tmp_path, monkeypatch, queries=("run",))
+    root = tmp_path / "seed"
+    (root / "a.py").write_text("class A:\n    @staticmethod\n    def run(): pass\n")
+    subprocess.run(["git", "-C", str(root), "add", "a.py"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=a@b.c",
+            "commit",
+            "-qm",
+            "py",
+        ],
+        check=True,
+    )
+    rows[0].update(
+        base_commit=subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+        ).strip(),
+        answer=[{"file": "a.py", "functions": ["A.run"]}],
+    )
+    benchmark.write_text(json.dumps(rows[0]))
+    search = runner.adapter.search
+    monkeypatch.setattr(
+        runner.adapter,
+        "search",
+        lambda *args: replace(
+            search(*args), hits=(ClaudeHit(1, "a.py", "run", "method", line, None, "why"),)
+        ),
+    )
+    route = json.loads(runner.run(benchmark, output).read_text())["cases"][0]["evaluation"][
+        "routes"
+    ]["claude-search"]
+    assert route["metrics"]["function_recall"] == 1
+    assert route["hits"][0]["qualified_name"] == "A.run"
+    assert route["hits"][0]["identity_resolution"]["source_verified"]
+    assert route["identity_resolution_stats"]["resolved_count"] == 1

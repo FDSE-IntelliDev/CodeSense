@@ -82,6 +82,45 @@ def test_evaluation_query_handles_pre_rerank_backfill_with_rerank_denoising():
     assert result["retrieval_mode"] == "codegen_with_lexical_backfill"
 
 
+@pytest.mark.parametrize("kept", [(4,), (1, 2), (4, 5), (1, 4, 6)])
+def test_evaluation_counts_surviving_backfill_after_rerank(kept):
+    from codesense.search import CodegenSupplementation, Hit, SearchResult
+
+    hits = [Hit(i, i, f"f{i}", "function", f"{i}.py", 1, 0.5) for i in range(1, 7)]
+
+    def run(query, **kwargs):
+        return SearchResult(
+            query,
+            route="codegen",
+            hits=[hits[i - 1] for i in kept],
+            supplementation=CodegenSupplementation(tuple(hits[:3]), True, (4, 5)),
+            pre_rerank_hits=tuple(hits[:5]),
+            rerank={"enabled": True, "status": "completed", "output_count": len(kept)},
+        )
+
+    result = _load_script()._evaluate_query(
+        SimpleNamespace(search=run),
+        {"query": "q", "answer": [{"file": "4.py"}]},
+        routes=("codegen",),
+        limit=5,
+    )["routes"]["codegen"]
+    assert "error" not in result
+    stats = result["retrieval_stats"]
+    surviving = len(set(kept) & {4, 5})
+    assert stats["backfill_count"] == stats["backfill_count_after_rerank"] == surviving
+    assert (
+        stats["primary_returned_count"]
+        == stats["primary_count_after_rerank"]
+        == len(kept) - surviving
+    )
+    assert stats["primary_count_before_rerank"] == 3
+    assert stats["backfill_count_before_rerank"] == result["supplementation"]["accepted_count"] == 2
+    assert result["metrics"]["file_recall"] == int(4 in kept)
+    assert [h["source"] for h in result["pre_rerank"]["hits"]] == (
+        ["codegen"] * 3 + ["lexical_backfill"] * 2
+    )
+
+
 def test_evaluation_does_not_forward_positional_only_options_as_keywords():
     from codesense.search import Hit, SearchResult
 
@@ -116,6 +155,9 @@ def test_evaluation_report_config_records_thinking_and_rerank_min_keep(tmp_path,
     monkeypatch.setattr(module, "RUN_ONLY", False)
     monkeypatch.setattr(module, "START_FROM", False)
     monkeypatch.setattr(module, "RERANK_MIN_KEEP", 5, raising=False)
+    # Test forwarding independently of the local experiment's manual settings.
+    for stage in ("BRIEF", "CODEGEN", "COMPILER", "JUDGE"):
+        monkeypatch.setattr(module, f"{stage}_ENABLE_THINKING", None)
     monkeypatch.setattr(module, "RERANK_ENABLE_THINKING", False, raising=False)
     monkeypatch.setattr(module, "_start_viewer", lambda meta: captured.update(meta))
     assert module.main() == 0
@@ -221,10 +263,13 @@ def test_codegen_primary_metrics_and_hit_sources_are_preserved(route) -> None:
         {
             "route": route,
             "limit": 20,
-            "pool_margin": module.CANDIDATE_POOL_MARGIN,
+            "expansion_margin": module.EXPANSION_MARGIN,
+            "rerank_pool_limit": 35,
             "enable_candidate_expansion": module.ENABLE_CANDIDATE_EXPANSION,
             "rerank": module.RERANK,
             "rerank_min_keep": module.RERANK_MIN_KEEP,
+            "candidate_pipeline_version": module.CANDIDATE_PIPELINE_VERSION,
+            "pool_strategy": module.POOL_STRATEGY,
             "source_root": None,
         }
     ]

@@ -72,6 +72,7 @@ def test_user_home_paths_expand_before_repository_resolution(tmp_path, monkeypat
     module = _load()
     monkeypatch.setenv("HOME", str(tmp_path))
     module.BENCHMARK = "~/queries.jsonl"
+    module.OUTPUT = "evaluation/codegraph/outputs/codegraph-evaluation.json"
     observed = {}
 
     class Runner:
@@ -90,3 +91,9 @@ def test_user_home_paths_expand_before_repository_resolution(tmp_path, monkeypat
         observed["output"]
         == SCRIPT.parents[1] / "evaluation/codegraph/outputs/codegraph-evaluation.json"
     )
+
+
+def test_defaults_isolate_historical_raw_evidence():
+    module = _load()
+    legacy = Path("evaluation/codegraph/outputs")
+    assert len({legacy, Path(module.OUTPUT).parent, Path(module.ALIGNED_OUTPUT).parent}) == 3

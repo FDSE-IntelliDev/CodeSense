@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from codesense.llm.usage import normalize_anthropic_usage
+from evaluation.hit_identity import PythonHitIdentityResolver
 from evaluation.retrieval_metrics import (
     gold_problems,
     mapping_records,
@@ -84,6 +85,7 @@ class ClaudeRunner:
         previous = _previous_generation(output, raw_base)
         self.projects.reset_run_cache()
         self._snapshots = {}
+        self._resolvers = {}
         cases: list[dict] = []
         state = "completed"
         tool_error = None
@@ -227,8 +229,15 @@ class ClaudeRunner:
                 return case, False
             phase = "search"
             result = self.adapter.search(info.root, evaluation["query"], self.limit)
+            # Project preparation already checked the read-only snapshot inventory.
+            key = (info.repo, info.base_commit)
+            if key not in self._resolvers:
+                self._resolvers[key] = PythonHitIdentityResolver(
+                    info.root, expected_commit=info.base_commit, source_mode="verified_snapshot"
+                )
+            resolved = self._resolvers[key].resolve_hits([asdict(h) for h in result.hits])
             metrics, labels = score_query(
-                result.hits,
+                resolved.hits,
                 answers,
                 evaluation["candidate_answers"],
                 trace_answers=evaluation["trace_answer"],
@@ -263,10 +272,11 @@ class ClaudeRunner:
                 "prompt_version": result.prompt_version,
                 "prompt_sha256": result.prompt_sha256,
                 "metrics": metrics,
-                "retrieval_stats": retrieval_stats(result.hits, requested_limit=self.limit),
+                "identity_resolution_stats": resolved.stats,
+                "retrieval_stats": retrieval_stats(resolved.hits, requested_limit=self.limit),
                 "hits": [
-                    {**asdict(hit), "label": label}
-                    for hit, label in zip(result.hits, labels, strict=True)
+                    {**hit, "label": label}
+                    for hit, label in zip(resolved.hits, labels, strict=True)
                 ],
                 "protocol_warnings": list(result.protocol_warnings),
                 "notes": notes,

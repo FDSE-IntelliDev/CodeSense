@@ -50,6 +50,43 @@ def retrieval_stats(
     }
 
 
+def search_retrieval_stats(
+    result: Mapping[str, Any],
+    *,
+    requested_limit: int,
+) -> dict[str, object]:
+    """Count lexical additions surviving rerank in both live and saved reports.
+
+    The writer labels hits by symbol ID. Rerank can drop primary hits and
+    promote other pool members, so the pre-rerank primary size cannot be
+    subtracted from the final length. Legacy reports may lack source labels.
+    """
+
+    def non_lexical_count(rows, fallback):
+        if all(hit.get("source") for hit in rows):
+            return sum(hit["source"] != "lexical_backfill" for hit in rows)
+        return fallback
+
+    hits = result["hits"]
+    previous = result.get("retrieval_stats") or {}
+    primary = non_lexical_count(hits, previous.get("primary_returned_count"))
+    stats = retrieval_stats(hits, requested_limit=requested_limit, primary_count=primary)
+    pre = (result.get("pre_rerank") or {}).get("hits", ())
+    if pre:
+        # accepted_count describes the original S5 suffix, before pruning.
+        accepted = (result.get("supplementation") or {}).get("accepted_count", 0)
+        before = non_lexical_count(pre, len(pre) - accepted)
+        if not 0 <= before <= len(pre):
+            raise ValueError("accepted_count must be between zero and pre-rerank count")
+        stats.update(
+            primary_count_before_rerank=before,
+            backfill_count_before_rerank=len(pre) - before,
+            primary_count_after_rerank=stats["primary_returned_count"],
+            backfill_count_after_rerank=stats["backfill_count"],
+        )
+    return stats
+
+
 def _prefix_metrics(
     hits: Sequence[object],
     metrics: Mapping[str, object],

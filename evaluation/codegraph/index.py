@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from codesense.lang.paths import is_test_source
+from codesense.source.models import SourcePolicy, SourceRules, SourceSpec
+from codesense.source.scope import SourceScope
 from evaluation.repo_cache import resolve_repo
+from evaluation.rescore import write_json
 
 from .adapter import CodeGraphAdapter
 from .models import CodeGraphError, IndexInfo
+
+VALID_SOURCE_SCOPES = ("native", "aligned")
+SOURCE_SCOPE_POLICY_PROD = "codesense-default:2"
 
 
 def contained_path(path: Path, parent: Path) -> Path:
@@ -33,16 +43,20 @@ class CodeGraphIndexManager:
         data_root: Path,
         projects_dir: Path,
         expected_version: str,
+        source_scope: str = "native",
     ) -> None:
         if not isinstance(expected_version, str) or not expected_version.strip():
             raise ValueError("CODEGRAPH_VERSION must name the installed exact version")
+        if source_scope not in VALID_SOURCE_SCOPES:
+            raise ValueError("unknown source_scope")
+        self.source_scope = source_scope
         self.adapter = adapter
         self.data_root = data_root.expanduser().resolve()
         # Source caches may be shared under evaluation; tool metadata stays local.
         self.projects_dir = contained_path(projects_dir, self.data_root.parent)
         self.expected_version = expected_version.strip()
         self._version_checked = False
-        self._cache: dict[tuple[str, str], IndexInfo | CodeGraphError] = {}
+        self._cache: dict[tuple[str, str, str], IndexInfo | CodeGraphError] = {}
 
     def check_version(self) -> None:
         """Verify the executable once per run, outside online command timing."""
@@ -60,7 +74,7 @@ class CodeGraphIndexManager:
             raise CodeGraphError("input_error", "invalid owner/repository")
         if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", base_commit):
             raise CodeGraphError("input_error", "base_commit must be a full Git commit hash")
-        key = (repo, base_commit.lower())
+        key = (repo, base_commit.lower(), self.source_scope)
         cached = self._cache.get(key)
         if isinstance(cached, CodeGraphError):
             raise cached
@@ -111,12 +125,86 @@ class CodeGraphIndexManager:
             if line:
                 raise ValueError(f"source checkout has uncommitted changes: {line}")
 
+    def _aligned_source(self, checkout: Path):
+        """Publish a filtered tracked tree without touching the native checkout."""
+        parent = contained_path(self.data_root / ".aligned_sources", self.data_root)
+        parent.mkdir(parents=True, exist_ok=True)
+        root = contained_path(parent / checkout.name, parent)
+        if root != parent / checkout.name:
+            raise ValueError("unexpected aligned snapshot path")
+        files = subprocess.check_output(
+            ["git", "-C", str(checkout), "ls-files", "-z"], timeout=self.adapter.index_timeout
+        ).split(b"\0")
+        tracked = {os.fsdecode(f) for f in files if f}
+        scope = SourceScope(checkout, (SourceSpec("all", ("*",), SourceRules()),), SourcePolicy())
+        # Load parent rules before nested .gitignore files, as in production traversal.
+        for rel in sorted(tracked, key=lambda x: x.count("/")):
+            if rel.rsplit("/", 1)[-1] != ".gitignore":
+                continue
+            path = checkout / rel
+            base = rel.rpartition("/")[0]
+            if not path.is_symlink() and (
+                not base or scope.decide_project(base, is_dir=True).included
+            ):
+                scope.add_ignore(
+                    base,
+                    path.read_text(encoding="utf-8", errors="replace").splitlines(),
+                    origin=rel,
+                )
+        included = []
+        excluded = 0
+        for rel in tracked:
+            if is_test_source(rel):
+                excluded += 1
+                continue
+            src = checkout / rel
+            if rel.split("/")[0] == ".codegraph" or src.is_symlink() or not src.is_file():
+                continue
+            if scope.decide_project(rel, is_dir=False).included:
+                included.append(rel)
+        if not root.exists():
+            with tempfile.TemporaryDirectory(dir=parent) as staging:
+                stage = Path(staging) / "source"
+                stage.mkdir()
+                for rel in included:
+                    dest = stage / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(checkout / rel, dest)
+                stage.rename(root)
+        else:
+            # Reject stale, added or modified sources before trusting a cached index.
+            import filecmp
+
+            found = set()
+            for directory, dirs, files in os.walk(root):
+                if Path(directory) == root and ".codegraph" in dirs:
+                    dirs.remove(".codegraph")
+                for file in files:
+                    path = Path(directory) / file
+                    if path.is_symlink():
+                        raise ValueError("unexpected symlink in aligned snapshot")
+                    found.add(path.relative_to(root).as_posix())
+            if found != set(included) or any(
+                not filecmp.cmp(root / f, checkout / f, shallow=False) for f in included
+            ):
+                raise ValueError("aligned snapshot differs from tracked sources")
+        return root, dict(
+            source_scope_policy=SOURCE_SCOPE_POLICY_PROD,
+            source_checkout_root=str(checkout),
+            included_file_count=len(included),
+            excluded_test_file_count=excluded,
+        )
+
     def _prepare_index(
         self, repo: str, commit: str, root: Path, rebuild: bool, started: float
     ) -> IndexInfo:
         """A ready record is published only after native status confirms the root."""
-        index_dir = contained_path(root / ".codegraph", root)
         metadata_dir = contained_path(self.data_root / ".metadata", self.data_root)
+        extra = {}
+        if self.source_scope == "aligned":
+            root, extra = self._aligned_source(root)
+            metadata_dir = contained_path(metadata_dir / "aligned", metadata_dir)
+        index_dir = contained_path(root / ".codegraph", root)
         metadata = contained_path(metadata_dir / f"{root.name}.json", metadata_dir)
         identity = {
             "repo": repo,
@@ -125,6 +213,7 @@ class CodeGraphIndexManager:
             "root": str(root),
             "index_dir": str(index_dir),
             "init_arguments": ["--yes"],
+            **extra,
         }
         # Check the file itself as well as its directory before native writes/reads.
         database_exists = contained_path(index_dir / "codegraph.db", index_dir).is_file()
@@ -137,6 +226,7 @@ class CodeGraphIndexManager:
         reusable = (
             database_exists
             and isinstance(previous, dict)
+            and previous.get("source_scope", "native") == self.source_scope
             and all(previous.get(key) == value for key, value in identity.items())
             and previous.get("state") == "ready"
         )
@@ -162,13 +252,12 @@ class CodeGraphIndexManager:
             if not reusable or rebuild:
                 record = {
                     **identity,
+                    "source_scope": self.source_scope,
                     "state": "ready",
                     "status": status,
                     "prepared_at": datetime.now(timezone.utc).isoformat(),
                 }
-                temporary = contained_path(metadata.with_suffix(".tmp"), metadata_dir)
-                temporary.write_text(json.dumps(record, indent=2), encoding="utf-8")
-                temporary.replace(metadata)
+                write_json(metadata, record)
         except CodeGraphError as exc:
             if exc.kind == "cancelled":
                 raise
