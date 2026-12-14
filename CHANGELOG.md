@@ -1,5 +1,34 @@
 # CodeSense Changelog
 
+## 2026-12-14 — 候选池审计加固、五桶损失分解与固定文件槽位同文件函数选池实验
+
+- **G0 核验加固与线上/离线 A0 统一**：`codesense/search.py` 抽离共享 `collect_pool_suffix()` 供线上 `_build_v2_rerank_pool_ids` 与离线实验共用；`evaluation/candidate_pool_experiment.py` 增加 `validate_sample_keys` 强校验（上游/冻结 S6 缺失、冗余、重复、跳过、不支持或无法恢复样本均直接阻断 G0），输出目录改为独占新建（保护历史产物只读），并拆分 `suffix_enum_ms`、`selection_elapsed_ms`、`materialise_ms`、`snippet_render_ms` 四段计时。
+- **五桶损失分解与同文件上界诊断**：新增 `evaluation/pool_opportunity.py` 实现互斥五桶归因（`in_s5`、`pool_added`、`in_u_not_pool`、`in_s0_not_u`、`missed_everywhere`）与锁死 S5/文件槽位/已有命中的同文件函数召回理论上界，并定位 Open-SWE Java `2273191b-e4da-409c-8297-52d6655662e4:task:0` 为查询要类、标注记 17 个 getter/setter 的标注粒度差异（索引完整）。
+- **固定文件槽位同文件重选实验（864 组池，零 LLM）**：新增 `evaluation/within_file_selection.py`（`A0` / `Name` / `NameGraph`）并接入 `experiment_mode="within_file"`，同步导出冻结池 `frozen_pools_for_rerank.json`。G0 144/144 S5、88/88 LocBench 冻结 S6、288/288 线上 A0 一致、0 不变量违规；`NameGraph` 在 TaskFlow Python 全部 4 格获 +1.56~+6.25pp 零损提升，但在主基准 LocBench 上 `Name`（-0.28~-1.08pp）与 `NameGraph`（-0.19~-0.83pp）全部 4 格均为净负，原因为词法直名或 1-hop S5 边按字典序压过了更高综合 QL 静态分的目标函数。严格门槛判定全员未过，确认继续保持 `A0` 为线上默认选池策略。
+
+## 2026-12-13 — V2 候选流水线预算解耦与证据自适应选池离线实验（P0 + P1）
+
+- **P0 候选流水线解耦（V2）**：`codesense/search.py` 拆出独立 `resolve_candidate_budgets`（统一 `Project.search` / `search` / CLI `--expansion-margin` & `--rerank-pool-limit` / 评估脚本与回放），分离 Stage 1 扩展窗口 `W = K + expansion_margin` 与 Stage 2B 重排池绝对上限 `B = rerank_pool_limit`（保留 `pool_margin` 独立旧别名并拒绝混传）。`codesense/llm/codegen.py` 改为引导 `answer = candidates` 且提示词不随 `B` 变化；`_codegen` 在 V2 取消二次截断并记录末尾 `top()`；公共 `Intent` 明确淘汰的 ID 在扩展、补齐与选池中统一排除。
+- **共享只读候选视图与运行时证据溯源**：`CandidatePoolView` 统一 S5、完整合法集 S 与扩展 S3 的读取、物化与片段生成，保证 S5 在改变重排开关 / `B` / 选池策略时逐项不变，且重排选中窗口外 `S − S3` 符号后完整保留 Hit、解释与分数。`UnitHit` 增加向后兼容的匹配来源字段，`ExpandedPool` 区分 `cluster_neighbor_ids` 与 `cluster_sibling_ids`，保持 V1 打分与回放一致。
+- **回放三模式与 G0/G1/G2 离线实验**：`evaluation/script_replay.py` 支持 `v1_faithful`、`v2_faithful`、`v2_counterfactual` 与单遍 `TrailingTopCapture`；新增 `evaluation/pool_selection.py`（朴素参照 + 惰性堆 `A0`–`A5`）与 `evaluation/candidate_pool_experiment.py` / `scripts/run_candidate_pool_experiment.py`（零 LLM 调用）。G0 在 LocBench（88/88 S5 + 88/88 冻结 S6）、TaskFlow Python（32/32）与 Open-SWE Java（24/24）全部一致，144/144 脚本运行时证实末尾 `top()`。G2 1,728 组池实测无策略同时通过 LocBench 双档与提示词字节门槛，按设计契约继续保留 `A0` 为线上默认。
+
+## 2026-12-13 — 重排后的检索计数与历史复算
+
+- 评估按最终保留的符号 ID 识别词法补齐结果，分别记录重排前后的主结果数与补齐数。重排删除主结果或提升池内其他符号时，计数与最终命中保持一致。
+- 离线复算共用相同的计数逻辑，兼容旧报告中缺少来源标记的重排前记录。原始补齐接受数保留在 `supplementation` 中，搜索与重排策略保持不变。
+
+## 2026-12-12 — LocBench 评分校准与候选漏斗诊断
+
+- Claude 和 CodeGraph 共用 Python 命中身份解析。按指定提交、文件、声明名和定义行或装饰器行唯一匹配限定名，保留原始命中顺序与解析依据。`scripts/rescore_report.py` 离线复算历史报告，校验基准身份，输出四个切片和共同成功集。
+- CodeGraph 支持独立的 `native` 和 `aligned` 源码、索引元数据与输出目录。对齐模式排除测试源码，支持放大检索窗口后按类型过滤。
+- 在线搜索与固定脚本回放共用候选扩展、静态选择、词法补齐及重排池构造。`scripts/analyze_oracle_funnel.py` 核验 S5 后输出算子轨迹、分阶段覆盖率、损失归因和冻结的 S6 候选池。LocBench 原始查询 44 题的两条生成路线共 88 次回放全部一致。
+
+## 2026-12-11 — LocBench 原始数据下载与确定性过滤
+
+- 新增 `evaluation/trace_adapters/locbench.py` 与薄手动入口 `scripts/prepare_locbench.py`：标准库分页下载、原子 raw 缓存、多格式本地加载、SHA-256 追溯、七级基础过滤、可选仓库限制及软诊断。过滤结果完整保留上游原始字段，可选导出首个拒绝原因清单；不接入 LLM、仓库克隆、索引或答案转换。
+- 真实 `czlll/Loc-Bench_V1` 560 条验收漏斗：`560 → 289 → 81 → 72 → 70 → 65 → 54 → 53`，保留 45 个仓库的 43 条 Performance Issue 与 10 条 Feature Request；重复运行验证零网络缓存复用及 raw 字节不变。产物位于已忽略的 `outputs/locbench/`。
+- 64 项纯离线配置、下载/加载、规则、漏斗、导出与入口参数透传测试以及 4 项 QL 隔离检查通过；全仓 Ruff 检查通过。全仓 pytest 另有 4 项已有文件的失败（CodeGraph 超时及三项手动入口默认路径断言），未改动这些文件或调试参数。
+
 ## 2026-12-10 — 饥饿池先补齐再重排修复与 `brief`/`codegen` 提示词语义收口
 
 - **修复饥饿候选池被 Rerank 过早屏蔽补全的顺序缺陷**：在 `codesense/search.py` 中将 `CODEGEN_ROUTES` 的 `_backfill_codegen` 调整至可选 Stage 2B `_rerank_snippets` 之前——当脚本自身命中数不足 `limit` 时，先用词法补齐填充候选池并标记 `source="backfill"`（通过 `ctx.symbols.get_many()` 单次批量补齐元数据、在 `_materialise_ordered()` 中保真回落），再交由 Rerank 统一提权与去噪；非饥饿池（`len(hits) >= limit`）零开销跳过并保持 `supplementation=None` 兼容，重排成功后不二次补齐。同步加固 `scripts/evaluation.py` 中 `primary_hits` 评分保护。

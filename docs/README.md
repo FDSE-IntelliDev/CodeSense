@@ -2,6 +2,9 @@
 
 | 文档 | 什么时候看 |
 |---|---|
+| [为什么研究两阶段检索](papers/2026-12-15-why-two-stage-codegen.md) | 从单轮定位、漏项分布到一次执行反馈的研究假设与实验证据 |
+| [论文实验资料索引](papers/reference.md) | 查原报告文件、样本范围、校验值、复算方法和待归档材料 |
+| [两阶段代码检索设计](superpowers/specs/2026-12-14-two-stage-evidence-driven-codegen-design.md) | 设计草案，含证据包、反馈修订、融合及实验决策条件 |
 | [current-search-pipeline.md](current-search-pipeline.md) | **当前流程**：init、lexical、planned、codegen、共享收尾与降级 |
 | [planned-strategy.md](planned-strategy.md) | **planned 详解**：结构化理解、术语接地、统计校验、计划生成执行、目标约束与降级 |
 | [Python language adapter 设计](superpowers/specs/2026-11-29-python-language-adapter-design.md) | **首版已实现**：tree-sitter 容错解析、Python 声明与关系、TaskFlow 接入 |
@@ -33,6 +36,7 @@
 | **还没实现的**设计方案 | `docs/design/`，标明状态 |
 | 已确认功能的设计规范与实施计划 | `docs/superpowers/specs/` 与 `docs/superpowers/plans/`，区分设计和实现状态 |
 | 操作手册、专题说明 | `docs/` |
+| 跨实验的论文证据链与工件引用 | `docs/papers/` |
 | 某个产物的数据结构 | `docs/schemas/` |
 | 某次设计决策的来龙去脉 | `docs/decisions/` |
 | 某个实验为什么跑、结果如何 | `experiments/EXP-XXXX/README.md` |
