@@ -7,18 +7,22 @@ does not install tracing hooks that would interfere with an IDE debugger.
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import json
 import math
 import re
 import textwrap
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 
 from codesense import Project
+from codesense.llm.codegen import CODEGEN_CANDIDATE_LIMIT
 from codesense.ql.context import EvalContext
 from codesense.ql.frag import Frag
 from codesense.ql.judge import NullJudge
@@ -26,18 +30,106 @@ from codesense.ql.operators import top
 from codesense.ql.script import ScriptError, normalize_script_contracts, run_script, validate_script
 from codesense.search import (
     CODEGEN_ROUTES,
-    _backfill_codegen,
+    DEFAULT_EXPANSION_MARGIN,
+    DEFAULT_POOL_STRATEGY,
+    UNSET,
     _enforce_target,
     _lexical,
     _namespace,
     _query_target,
-    _rank,
     _ranking_options,
     _returned_target,
+    finalize_deterministic_candidates,
     normalise_target,
+    resolve_candidate_budgets,
 )
 from evaluation.retrieval_metrics import _score, normalise_metric_cutoffs, retrieval_stats
 from evaluation.retrieval_report import summarize, trace_coverage
+
+REPLAY_MODES = ("v1_faithful", "v2_faithful", "v2_counterfactual")
+
+
+def infer_replay_mode(config: Mapping[str, object]) -> str:
+    """Default legacy reports without candidate_pipeline_version to V1 faithful."""
+    version = config.get("candidate_pipeline_version")
+    if version is None or version == "v1":
+        return "v1_faithful"
+    if version == "v2":
+        return "v2_faithful"
+    raise ValueError(f"unknown candidate_pipeline_version: {version!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class TrailingTopResult:
+    """Runtime-verified trailing ``top()`` capture for single-pass counterfactual replay."""
+
+    status: str  # "proven_trailing_top" | "as_returned" | "unrecoverable_trailing_top"
+    actual_answer: Frag | None
+    counterfactual_frag: Frag | None
+    limit_arg: int | None = None
+    top_call_count: int = 0
+
+
+def _answer_assignment_has_top_call(source: str) -> bool:
+    """Read-only AST check: does any top-level assignment to ``answer`` invoke ``top``?"""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    for stmt in reversed(tree.body):
+        if isinstance(stmt, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "answer" for target in stmt.targets
+        ):
+            return any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "top"
+                for node in ast.walk(stmt.value)
+            )
+    return False
+
+
+class TrailingTopCapture:
+    """Capture ``top()`` inputs during one script execution without rewriting AST."""
+
+    def __init__(self) -> None:
+        self._calls: list[tuple[Frag, Frag, int | None]] = []
+
+    def wrap_namespace(self, namespace: Mapping[str, object]) -> dict[str, object]:
+        wrapped = dict(namespace)
+        op = wrapped.get("top")
+        if callable(op):
+            sig = inspect.signature(op)
+
+            @wraps(op)
+            def captured(*args: object, **kwargs: object) -> object:
+                bound = sig.bind(*args, **kwargs)
+                in_frag = bound.arguments.get("frag")
+                n_arg = bound.arguments.get("n")
+                result = op(*args, **kwargs)
+                if isinstance(in_frag, Frag) and isinstance(result, Frag):
+                    limit_val = (
+                        int(n_arg)
+                        if isinstance(n_arg, int) and not isinstance(n_arg, bool)
+                        else None
+                    )
+                    self._calls.append((result, in_frag, limit_val))
+                return result
+
+            wrapped["top"] = captured
+        return wrapped
+
+    def resolve(self, answer: Frag | None, source: str) -> TrailingTopResult:
+        """Prove whether ``answer`` is the direct return object of a trailing ``top()``."""
+        count = len(self._calls)
+        if not isinstance(answer, Frag):
+            return TrailingTopResult("unrecoverable_trailing_top", answer, None, None, count)
+        for result, in_frag, limit_arg in reversed(self._calls):
+            if result is answer:
+                return TrailingTopResult("proven_trailing_top", answer, in_frag, limit_arg, count)
+        if count == 0 or not _answer_assignment_has_top_call(source):
+            return TrailingTopResult("as_returned", answer, answer, None, count)
+        return TrailingTopResult("unrecoverable_trailing_top", answer, None, None, count)
 
 
 @dataclass(frozen=True)
@@ -59,6 +151,8 @@ class ReplayTarget:
     original_metrics: Mapping[str, object]
     notes: Sequence[str]
     original_error: str | None = None
+    judge_used: bool = False
+    saved_target: tuple[str, ...] | None = None
 
 
 def load_replay_context(
@@ -186,15 +280,39 @@ def finalize_replay(
     cutoffs: Sequence[int] | None = None,
     include_test_files: bool = False,
     script_error: Exception | None = None,
+    pool_margin: object = UNSET,
+    expansion_margin: object = UNSET,
+    rerank_pool_limit: object = UNSET,
+    enable_candidate_expansion: bool = True,
+    return_bundle: bool = False,
+    replay_mode: str = "v1_faithful",
+    pool_strategy: str = DEFAULT_POOL_STRATEGY,
+    pool_selector: Callable[..., tuple[list[int], Mapping[str, object] | None]] | None = None,
+    saved_target: tuple[str, ...] | None = None,
+    counterfactual_source: str | None = None,
 ) -> dict[str, object]:
     """Apply target/ranking/backfill, or lexical fallback, without any LLM repair."""
     if route not in CODEGEN_ROUTES:
         raise ValueError("replay supports codegen and ultra-codegen only")
-    if isinstance(limit, bool) or not isinstance(limit, int) or not 0 < limit <= 20:
-        raise ValueError("replay limit must be an integer from 1 to 20")
+    if replay_mode not in REPLAY_MODES:
+        raise ValueError(f"replay_mode must be one of {REPLAY_MODES}, got {replay_mode!r}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("replay limit must be a positive integer")
+    if replay_mode == "v1_faithful" and expansion_margin is UNSET and rerank_pool_limit is UNSET:
+        budgets = resolve_candidate_budgets(
+            limit, pool_margin=15 if pool_margin is UNSET else pool_margin
+        )
+    else:
+        budgets = resolve_candidate_budgets(
+            limit,
+            expansion_margin=expansion_margin,
+            rerank_pool_limit=rerank_pool_limit,
+            pool_margin=pool_margin,
+        )
+    pipeline_version = "v1" if replay_mode == "v1_faithful" else "v2"
     cutoffs = normalise_metric_cutoffs(
-        tuple(k for k in (1, 5, 10, 20) if k <= limit) if cutoffs is None else cutoffs,
-        limit=limit,
+        tuple(k for k in (1, 5, 10, 20) if k <= budgets.limit) if cutoffs is None else cutoffs,
+        limit=budgets.limit,
     )
     # A saved runtime contract is authoritative, even []; raw model targets
     # remain the fallback for historical reports predating online correction.
@@ -205,29 +323,45 @@ def finalize_replay(
         script_error = ScriptError("generated script returned an empty or non-Frag answer")
     if script_error is not None:
         actual_route = "lexical"
-        frag, _, notes, target = _lexical(query, ctx, "", (), None, hint, False, False, limit, None)
-        notes.insert(0, f"fixed script failed ({script_error}); fell back to lexical")
-    else:
-        target = hint if hint is not None else _returned_target(answer)
-        target = target if target is not None else _query_target(query)
-        frag = top(answer, 20, **_ranking_options(ctx, target))
-    frag = _enforce_target(frag, ctx, target)
-    primary_hits = _rank(frag, limit, ctx=ctx, target=target)
-    hits = primary_hits
-    supplementation = None
-    if actual_route in CODEGEN_ROUTES:
-        hits, supplementation, extra_notes = _backfill_codegen(
-            primary_hits,
-            query,
-            ctx,
-            project="",
-            vocabulary=(),
-            target=target,
-            limit=limit,
-            judge=False,
-            progress=None,
+        frag, _, notes, target = _lexical(
+            query, ctx, "", (), None, hint, False, False, budgets.limit, None
         )
-        notes.extend(extra_notes)
+        notes.insert(0, f"fixed script failed ({script_error}); fell back to lexical")
+    elif pipeline_version == "v1":
+        target = hint if hint is not None else _returned_target(answer)
+        # The route cap is applied before query-text target inference online in V1.
+        cap = max(CODEGEN_CANDIDATE_LIMIT, budgets.limit + budgets.expansion_margin)
+        frag = top(answer, cap, **_ranking_options(ctx, target))
+        target = target if target is not None else _query_target(query)
+    else:
+        # V2 S1b is identity (pass-through); preserve complete script candidate set.
+        frag = answer
+        if replay_mode == "v2_faithful" and saved_target is not None:
+            target = saved_target
+        else:
+            target = hint if hint is not None else _returned_target(answer)
+            target = target if target is not None else _query_target(query)
+    bounded = frag
+    bundle = finalize_deterministic_candidates(
+        _enforce_target(frag, ctx, target),
+        ctx=ctx,
+        query=query,
+        route=actual_route,
+        target=target,
+        limit=budgets.limit,
+        expansion_margin=budgets.expansion_margin,
+        rerank_pool_limit=budgets.rerank_pool_limit,
+        enable_candidate_expansion=enable_candidate_expansion,
+        materialize_rerank_pool=return_bundle,
+        build_pool=return_bundle,
+        pipeline_version=pipeline_version,
+        pool_strategy=pool_strategy,
+        pool_selector=pool_selector,
+    )
+    primary_hits = bundle.static_hits
+    hits = bundle.final_hits
+    supplementation = bundle.supplementation
+    notes.extend(bundle.notes)
     final = _scored(
         hits, answer_gold, trace_answers, candidate_answers, include_test_files, cutoffs
     )
@@ -237,11 +371,17 @@ def finalize_replay(
         "actual_route": actual_route,
         "route_fidelity": route == actual_route,
         "target": target,
+        "replay_mode": replay_mode,
+        "candidate_pipeline_version": pipeline_version,
+        "pool_strategy": pool_strategy,
+        "counterfactual_source": counterfactual_source,
         "notes": notes,
         "replay_diagnostic": str(script_error) if script_error is not None else None,
         "script_error_kind": getattr(script_error, "kind", None),
         "understanding": understanding,
     }
+    if return_bundle:
+        result.update(deterministic_bundle=bundle, s1b_frag=bounded)
     if supplementation is not None:
         result["primary"] = _scored(
             primary_hits, answer_gold, trace_answers, candidate_answers, include_test_files, cutoffs
@@ -272,6 +412,8 @@ def _targets(report: Mapping[str, object], case: Mapping[str, object], routes):
         if route not in evaluation.get("routes", {}):
             raise ValueError(f"query {case['query_id']} has no {route} artifact")
         result = evaluation["routes"][route]
+        raw_target = result.get("target")
+        saved_target = normalise_target(raw_target) if isinstance(raw_target, list) else None
         yield ReplayTarget(
             str(case["query_id"]),
             str(case["repo"]),
@@ -288,6 +430,13 @@ def _targets(report: Mapping[str, object], case: Mapping[str, object], routes):
             result.get("metrics", {}),
             result.get("notes", ()),
             result.get("error"),
+            any(
+                stage.get("stage") == "judge"
+                for stage in ((result.get("runtime") or {}).get("token_usage") or {}).get(
+                    "stages", []
+                )
+            ),
+            saved_target=saved_target,
         )
 
 
@@ -300,16 +449,48 @@ def _report(path: Path) -> dict:
     return data
 
 
-def _finish(target, answer, ctx, config, fingerprint, error=None):
+def _finish(
+    target,
+    answer,
+    ctx,
+    config,
+    fingerprint,
+    error=None,
+    *,
+    return_bundle=False,
+    replay_mode: str | None = None,
+    expansion_margin: object = UNSET,
+    rerank_pool_limit: object = UNSET,
+    pool_strategy: str = DEFAULT_POOL_STRATEGY,
+    pool_selector: Callable[..., tuple[list[int], Mapping[str, object] | None]] | None = None,
+    counterfactual_source: str | None = None,
+):
     """One completion path shared by batch runs and native debugger exports."""
     if not target.script.strip():
         return _unavailable(target, "no saved script: cannot replay an unavailable artifact")
     if error is not None and not isinstance(error, ScriptError):
         error = ScriptError(f"execution failed: {type(error).__name__}: {error}")
+    mode = replay_mode if replay_mode is not None else infer_replay_mode(config)
     # An ordinary script generated after understanding failure cannot replay
     # the missing semantic stage or become a faithful ultra-codegen success.
     execution_route = _execution_route(target)
     limit = config.get("search_limit", 20)
+    budget_kwargs: dict[str, object] = {}
+    if mode == "v1_faithful":
+        budget_kwargs["pool_margin"] = config.get("candidate_pool_margin", 15)
+    else:
+        budget_kwargs["expansion_margin"] = (
+            config.get(
+                "expansion_margin", config.get("candidate_pool_margin", DEFAULT_EXPANSION_MARGIN)
+            )
+            if expansion_margin is UNSET
+            else expansion_margin
+        )
+        budget_kwargs["rerank_pool_limit"] = (
+            config.get("rerank_pool_limit", UNSET)
+            if rerank_pool_limit is UNSET
+            else rerank_pool_limit
+        )
     result = finalize_replay(
         answer,
         ctx,
@@ -323,7 +504,21 @@ def _finish(target, answer, ctx, config, fingerprint, error=None):
         cutoffs=config.get("metric_cutoffs", ()),
         include_test_files=config.get("include_test_files", False),
         script_error=error,
+        enable_candidate_expansion=config.get("enable_candidate_expansion", True),
+        return_bundle=return_bundle,
+        replay_mode=mode,
+        pool_strategy=pool_strategy,
+        pool_selector=pool_selector,
+        saved_target=target.saved_target,
+        counterfactual_source=counterfactual_source,
+        **budget_kwargs,
     )
+    if (
+        target.judge_used
+        or config.get("judge")
+        or any("intent fallback" in note and "judged" in note for note in target.notes)
+    ):
+        result["parity_unsupported_reason"] = "historical_llm_judge_unpersisted"
     result.update(
         original_actual_route=target.actual_route,
         original_route_fidelity=target.route_fidelity,
@@ -365,6 +560,31 @@ def _unavailable(target: ReplayTarget, diagnostic: str) -> dict[str, object]:
     }
 
 
+def _run_saved_script(target, ctx, observer=None, *, capture_trailing_top: bool = False):
+    """Keep validation and script execution identical for replay and attribution."""
+    capture = TrailingTopCapture() if capture_trailing_top else None
+    try:
+        source = normalize_script_contracts(target.script)
+        namespace = _namespace(
+            ctx,
+            judge=False,
+            target=_understanding_target_hint(_execution_route(target), target.understanding),
+        )
+        if observer is not None:
+            namespace = observer.wrap_namespace(namespace)
+        if capture is not None:
+            namespace = capture.wrap_namespace(namespace)
+        validate_script(source, namespace)
+        answer = run_script(source, namespace)
+        if capture is not None:
+            return answer, None, capture.resolve(answer, source)
+        return answer, None
+    except ScriptError as exc:
+        if capture is not None:
+            return None, exc, TrailingTopResult("unrecoverable_trailing_top", None, None, None, 0)
+        return None, exc
+
+
 def _replay_group(key, entries, *, indexes_dir, config, context_overrides):
     """Load one revision; release its project, context and namespaces on return.
 
@@ -389,18 +609,7 @@ def _replay_group(key, entries, *, indexes_dir, config, context_overrides):
         ctx = replace(ctx, **context_overrides, judge=NullJudge())
     for output, target in pending:
         started = time.perf_counter()
-        answer, error = None, None
-        try:
-            source = normalize_script_contracts(target.script)
-            namespace = _namespace(
-                ctx,
-                judge=False,
-                target=_understanding_target_hint(_execution_route(target), target.understanding),
-            )
-            validate_script(source, namespace)
-            answer = run_script(source, namespace)
-        except ScriptError as exc:
-            error = exc
+        answer, error = _run_saved_script(target, ctx)
         result = _finish(target, answer, ctx, config, fingerprint, error)
         result["elapsed"] = time.perf_counter() - started
         result["elapsed_scope"] = "fixed_script_execution_and_completion_no_llm"

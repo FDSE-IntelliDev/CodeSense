@@ -641,7 +641,14 @@ def test_replay_infers_target_from_full_answer_before_candidate_cap(replay_input
         },
     )
     result = finalize_replay(
-        answer, ctx, query="logic", route="codegen", understanding=None, limit=20, answer_gold=[]
+        answer,
+        ctx,
+        query="logic",
+        route="codegen",
+        understanding=None,
+        limit=20,
+        pool_margin=0,
+        answer_gold=[],
     )
     assert result["target"] == () and result["primary"]["hits"] == []
 
@@ -769,3 +776,56 @@ def test_native_framework_context_survives_script_rebinding(replay_input, tmp_pa
     result = json.loads(raw.stdout)
     assert result["metrics"]["file_recall"] == 1.0
     assert result["supplementation"]["error"] is None
+
+
+def test_replay_shared_pipeline(monkeypatch):
+    import importlib
+
+    from evaluation.script_replay import finalize_replay
+    from tests.unit.ql.test_expansion_and_rerank import _build_expansion_fixture
+
+    ctx, frag = _build_expansion_fixture()
+    mod = importlib.import_module("codesense.search")
+    monkeypatch.setattr(mod, "_codegen", lambda *a, **k: (frag, "", [], ()))
+    for k in (3, 6, 25):
+        kw = dict(query="example", route="codegen", limit=k, pool_margin=5)
+        online = mod.search(ctx=ctx, llm=object(), trace=False, **kw)
+        result = finalize_replay(
+            frag, ctx, understanding=None, answer_gold=[], return_bundle=True, **kw
+        )
+        bundle = result["deterministic_bundle"]
+        assert tuple(online.hits) == bundle.final_hits
+        assert len(bundle.rerank_pool_ids) <= k + 5
+        assert bundle.expanded.rollup_added_ids and bundle.expanded.cluster_added_ids
+
+
+def test_large_script_limit():
+    from evaluation.script_replay import finalize_replay
+    from tests.unit.test_search import make_file_target_context, scored_frag
+
+    ctx = make_file_target_context(())
+    result = finalize_replay(
+        scored_frag(ctx, [0.5] * 50),
+        ctx,
+        query="q",
+        route="codegen",
+        understanding=None,
+        limit=20,
+        answer_gold=[],
+        return_bundle=True,
+    )
+    assert len(result["s1b_frag"]) == 35
+
+
+def test_judge_parity_unsupported(replay_input):
+    from evaluation.script_replay import replay_evaluation
+
+    path, indexes, data = replay_input
+    data["cases"][0]["evaluation"]["routes"]["codegen"]["notes"] = [
+        "intent fallback (tail) judged 15 candidates, kept 3"
+    ]
+    path.write_text(json.dumps(data))
+    row = replay_evaluation(path, indexes_dir=indexes)["cases"][0]["evaluation"]["routes"][
+        "codegen"
+    ]
+    assert row["parity_unsupported_reason"] == "historical_llm_judge_unpersisted"
