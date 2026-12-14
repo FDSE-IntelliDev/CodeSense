@@ -579,7 +579,9 @@ def test_codegen_rejects_invalid_limit_before_llm(ctx, limit, codegen_route) -> 
         search("alloc", ctx, route=codegen_route, limit=limit, llm=Exploding(), trace=False)
 
 
-def test_codegen_runtime_caps_candidates_at_twenty(ctx, monkeypatch, codegen_route) -> None:
+def test_codegen_runtime_preserves_candidates_in_v2_and_caps_in_v1(
+    ctx, monkeypatch, codegen_route
+) -> None:
     from codesense.search import _codegen
 
     source = (
@@ -587,8 +589,12 @@ def test_codegen_runtime_caps_candidates_at_twenty(ctx, monkeypatch, codegen_rou
         '(LexicalSatisfier(terms=(Term("unrelated"),)),)), ctx)'
     )
     monkeypatch.setattr("codesense.llm.ScriptGenerator.generate", lambda *a, **k: source)
-    frag, _, _, _ = _codegen("unrelated", ctx, "", (), object(), None, False, False, 7, None)
-    assert len(frag) == 20
+    frag_v2, _, _, _ = _codegen("unrelated", ctx, "", (), object(), None, False, False, 7, None)
+    assert len(frag_v2) > 20
+    frag_v1, _, _, _ = _codegen(
+        "unrelated", ctx, "", (), object(), None, False, False, 7, None, pipeline_version="v1"
+    )
+    assert len(frag_v1) == 20
     assert (
         len(search("unrelated", ctx, route=codegen_route, llm=object(), limit=7, trace=False)) == 7
     )
@@ -2203,3 +2209,72 @@ class TestSearchResult:
 
     def test_len_counts_hits(self) -> None:
         assert len(SearchResult(query="q")) == 0
+
+
+@pytest.mark.parametrize(
+    "scenario", ["rollup", "cluster", "backfill", "disabled", "small", "empty", "file"]
+)
+def test_rerank_pool_parity(monkeypatch, scenario):
+    from codesense.llm import LlmConfig
+    from codesense.llm.rerank import RerankOutcome
+    from tests.unit.ql.test_expansion_and_rerank import _build_expansion_fixture, rerank_context
+
+    module = importlib.import_module("codesense.search")
+    finalize = module.finalize_deterministic_candidates
+    ctx, frag = _build_expansion_fixture()
+    target = ()
+    limit = 3 if scenario == "small" else 6
+    if scenario == "backfill":
+        ctx = rerank_context(monkeypatch)
+        frag = module._namespace(ctx)["match"]("handler").induced([1])
+    elif scenario == "empty":
+        frag = Frag()
+    elif scenario == "file":
+        ctx = make_file_target_context((0, 1))
+        frag = scored_frag(ctx, [0.95, 0.9])
+        target = ("file",)
+    elif scenario == "cluster":
+        target = ("method",)
+    monkeypatch.setattr(module, "_codegen", lambda *a, **kw: (frag, "", [], target))
+    seen = []
+
+    def rerank(self, query, candidates, *, limit):
+        seen.extend(candidates)
+        return RerankOutcome((), "fallback", "mock")
+
+    monkeypatch.setattr("codesense.llm.rerank.SnippetReranker.rerank", rerank)
+    kwargs = dict(
+        target=target, limit=limit, pool_margin=5, enable_candidate_expansion=scenario != "disabled"
+    )
+    result = search(
+        "handler",
+        ctx,
+        route="codegen",
+        llm=LlmConfig(api_key="test"),
+        rerank=True,
+        trace=False,
+        **kwargs,
+    )
+    bundle = finalize(
+        module._enforce_target(frag, ctx, target),
+        ctx=ctx,
+        route="codegen",
+        query="handler",
+        materialize_rerank_pool=True,
+        **kwargs,
+    )
+    assert [(h.symbol_id, h.score) for h in result.hits] == [
+        (h.symbol_id, h.score) for h in bundle.final_hits
+    ]
+    assert [
+        (h.candidate_id, h.symbol_id, h.static_rank, h.source, h.file, h.name, h.line) for h in seen
+    ] == [
+        (e.candidate_id, e.symbol_id, e.hit.rank, e.source, e.hit.file, e.hit.name, e.hit.line)
+        for e in bundle.rerank_pool_entries
+    ]
+    if scenario in ("rollup", "cluster", "backfill"):
+        assert scenario in {h.source for h in seen}
+    if scenario == "small":
+        assert len(seen) == 8
+    if scenario == "file":
+        assert seen and all(h.kind == "file" for h in seen)

@@ -32,7 +32,7 @@ from pathlib import Path
 from codesense.index import Index
 from codesense.indexing.finetune import FINETUNE_PROFILES
 from codesense.indexing.grounding import STRATEGIES
-from codesense.search import ROUTES
+from codesense.search import DEFAULT_EXPANSION_MARGIN, ROUTES, UNSET
 
 __all__ = ["find_index", "main"]
 
@@ -157,7 +157,9 @@ def _query(args: argparse.Namespace) -> int:
         limit=args.limit,
         judge=args.judge,
         max_codegen_repairs=args.codegen_repairs,
-        pool_margin=args.pool_margin,
+        expansion_margin=UNSET if args.expansion_margin is None else args.expansion_margin,
+        rerank_pool_limit=UNSET if args.rerank_pool_limit is None else args.rerank_pool_limit,
+        pool_margin=UNSET if args.pool_margin is None else args.pool_margin,
         enable_candidate_expansion=not args.no_candidate_expansion,
         rerank=args.rerank,
         rerank_min_keep=args.rerank_min_keep,
@@ -347,11 +349,28 @@ def _parser() -> argparse.ArgumentParser:
     )
     query.add_argument("-n", "--limit", type=int, default=20, help="how many results")
     query.add_argument(
+        "--expansion-margin",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            f"extra candidates beyond --limit for Stage 1 expansion window "
+            f"(default: {DEFAULT_EXPANSION_MARGIN})"
+        ),
+    )
+    query.add_argument(
+        "--rerank-pool-limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="absolute Stage 2B rerank pool cap B >= --limit (default: --limit + 15)",
+    )
+    query.add_argument(
         "--pool-margin",
         type=int,
-        default=15,
+        default=None,
         metavar="N",
-        help="extra candidates retained beyond --limit for expansion and rerank (default: 15)",
+        help="legacy alias setting both expansion margin and rerank pool margin to N",
     )
     query.add_argument(
         "--no-candidate-expansion",

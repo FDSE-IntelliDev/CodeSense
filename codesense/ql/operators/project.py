@@ -15,16 +15,26 @@ __all__ = ["project"]
 _BACKWARD_FANOUT_EDGES = frozenset({"calls", "references", "imports"})
 
 
-def _scale_evidence(evidence: Evidence, scale: float) -> Evidence:
-    """Scale one propagation path, retaining immutable provenance and verdicts."""
-    if scale >= 1.0 or not evidence.unit_hits:
+def _project_evidence(evidence: Evidence, scale: float = 1.0) -> Evidence:
+    """Carry source evidence across a graph edge, marking every hit as projected."""
+    if not evidence.unit_hits:
         return evidence
+    if scale >= 1.0:
+        if all(hit.projected for hit in evidence.unit_hits):
+            return evidence
+        return Evidence(
+            unit_hits=tuple(
+                hit if hit.projected else replace(hit, projected=True) for hit in evidence.unit_hits
+            ),
+            verdicts=evidence.verdicts,
+        )
     return Evidence(
         unit_hits=tuple(
             replace(
                 hit,
                 score=hit.score * scale,
                 term_weights=tuple((token, weight * scale) for token, weight in hit.term_weights),
+                projected=True,
             )
             for hit in evidence.unit_hits
         ),
@@ -75,12 +85,12 @@ def project(
                 if relation.kind in _BACKWARD_FANOUT_EDGES:
                     targets_by_kind.setdefault(relation.kind, set()).add(relation.source_id)
         scaled_by_kind: dict[str, Evidence] = {}
+        projected_unscaled: Evidence | None = None
         for relation in selected:
             target_id = relation.target_id if direction == "forward" else relation.source_id
             target = ctx.symbols.get(target_id)
             if target is None or (wanted is not None and target.kind not in wanted):
                 continue
-            carried_ev = src_ev
             if damping_enabled and relation.kind in _BACKWARD_FANOUT_EDGES:
                 # Each source/kind allocates scaled hits once, even for a hub.
                 if relation.kind not in scaled_by_kind:
@@ -88,8 +98,14 @@ def project(
                     hub_scale = (
                         1.0 / math.sqrt(fanout / pivot) if pivot > 0.0 and fanout > pivot else 1.0
                     )
-                    scaled_by_kind[relation.kind] = _scale_evidence(src_ev, decay * hub_scale)
+                    scaled_by_kind[relation.kind] = _project_evidence(src_ev, decay * hub_scale)
                 carried_ev = scaled_by_kind[relation.kind]
+            elif target_id == source_id:
+                carried_ev = src_ev
+            else:
+                if projected_unscaled is None:
+                    projected_unscaled = _project_evidence(src_ev, 1.0)
+                carried_ev = projected_unscaled
             graph_hit = UnitHit(
                 unit="projection",
                 signal="graph",
@@ -97,6 +113,9 @@ def project(
                 field=relation.kind,
                 score=0.0,
                 span=relation.site,
+                match_reason=direction,
+                origin_symbol_id=source_id,
+                projected=False,
             )
             carried = carried_ev.merge(Evidence(unit_hits=(graph_hit,)))
             nodes[target_id] = target

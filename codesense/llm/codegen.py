@@ -128,13 +128,13 @@ base = match(
 aux = match(["flush", "watermark", "limit"], concept="eviction trigger")
 weighted = boost(base, reach(aux, edge="calls", direction="any", hops=(1, 2)), label="trigger")
 candidates = cohere(weighted)
-answer = top(candidates, 20)
+answer = candidates
 
 Example B: coequal components contribute candidates before weighting:
 producer = match(["dispatch", "queue", "schedule"], concept="task dispatch")
 consumer = match(["worker", "retry", "backoff"], concept="worker retry handling")
 candidates = cohere(producer | consumer)
-answer = top(candidates, 20)
+answer = candidates
 """
 
 # Legacy empty-language prompts keep the complete Java reference.
@@ -170,9 +170,9 @@ Search strategy and constraints:
 
 Output the script only, with no explanation. The script must:
 - assign its result to a variable named `answer`
-- Return the top {candidate_limit} candidate code elements; if fewer candidates
-  remain, return all available candidates. Finish with
-  `answer = top(candidates, {candidate_limit})`; do not guess a smaller final budget.
+- Return the full scored candidate set directly with `answer = candidates`
+  (do not add a final framework cap `top(candidates, N)`; reserve `top()` for
+  explicit sub-queries, seed narrowing, or operator arguments).
 - use `ctx` and the operators listed above directly (**write no imports**)
 - use comments to say **why the steps are ordered this way**, not what the
   operators do
@@ -213,7 +213,12 @@ def _generation_prompt(
     probe: ProbeReport | None = None,
     candidate_limit: int = CODEGEN_CANDIDATE_LIMIT,
 ) -> str:
-    """Keep plain codegen unchanged; reuse the same context during repair."""
+    """Keep plain codegen unchanged; reuse the same context during repair.
+
+    ``candidate_limit`` is kept only for source compatibility; V2 generation
+    prompts never depend on downstream rerank pool budgets.
+    """
+    _ = candidate_limit
     languages = tuple(sorted({name.strip().lower() for name in languages if name.strip()}))
     prompt = PROMPT.format(
         project=project,
@@ -228,7 +233,6 @@ def _generation_prompt(
         symbols=f"{symbols:,}",
         edges=f"{edges:,}",
         judging="enabled" if judge_enabled else "disabled",
-        candidate_limit=candidate_limit,
     )
     if brief is not None:
         prompt += (
@@ -250,13 +254,14 @@ def _generation_prompt(
             "3. Graph entries are indexed relation evidence with direction and confidence; "
             "missing edges do not imply absence of a relationship. Keep reasonable lexical recall. "
             "Use project to add related low-overlap nodes, union with the base, "
-            f"then cohere/top({candidate_limit}).\n"
+            "then cohere(candidates) and assign `answer = candidates`.\n"
             "4. Compare your base to base_preview and make targeted improvements. Preview is "
             "evidence, not a predefined script variable; "
             "rebuild it with the documented operators.\n"
             "5. boost/cohere add no nodes. When targets is empty [], do not add "
             "only(..., kind='callable') (that drops classes/types) or turn component topics "
-            f"into file path filters. Return at most top({candidate_limit}).\n"
+            "into file path filters. Assign `answer = candidates` without a final "
+            "framework `top()`.\n"
         )
     elif understanding is not None:
         payload = json.dumps(understanding.model_dump(mode="json"), ensure_ascii=False)

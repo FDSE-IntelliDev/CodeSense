@@ -74,6 +74,9 @@ class ExpandedPool:
     cluster_added_ids: frozenset[int]
     focus_files: tuple[str, ...]
     addition_scores: dict[int, float]
+    # Separate direct calls/references neighbors from same-owner contains siblings.
+    cluster_neighbor_ids: frozenset[int] = frozenset()
+    cluster_sibling_ids: frozenset[int] = frozenset()
 
 
 def _norm_file(path: str) -> str:
@@ -105,12 +108,16 @@ def expand_candidates(
     limit: int,
     target: Sequence[str] = (),
     config: ExpansionConfig | None = None,
+    excluded_ids: frozenset[int] = frozenset(),
 ) -> ExpandedPool:
     """Expand the top ``limit + pool_margin`` base pool via local graph structure.
 
     Runs in O(|V_pool| + |E_local|) with zero LLM calls:
     1. Normalized Owner Class Roll-up (damped by class member count M_C).
     2. Main-File Cluster expansion (1-hop calls/references + shared-owner siblings).
+
+    ``excluded_ids`` holds symbol IDs explicitly rejected by the public semantic
+    judge; they are excluded before expansion quotas and static selection.
     """
     cfg = config or DEFAULT_EXPANSION_CONFIG
     if not frag or limit <= 0:
@@ -122,6 +129,8 @@ def expand_candidates(
             cluster_added_ids=frozenset(),
             focus_files=(),
             addition_scores={},
+            cluster_neighbor_ids=frozenset(),
+            cluster_sibling_ids=frozenset(),
         )
 
     target_tuple = tuple(target)
@@ -138,6 +147,7 @@ def expand_candidates(
                 -sid,
             )
             for sid in frag.nodes
+            if sid not in excluded_ids
         ),
         reverse=True,
     )
@@ -154,6 +164,8 @@ def expand_candidates(
     addition_scores: dict[int, float] = {}
     rollup_added: set[int] = set()
     cluster_added: set[int] = set()
+    cluster_neighbor_added: set[int] = set()
+    cluster_sibling_added: set[int] = set()
 
     # -- Submodule A: Normalized Owner Class Roll-up -------------------------
     if _allows_types(target_tuple) and cfg.max_rollup_classes > 0:
@@ -166,6 +178,8 @@ def expand_candidates(
             member_name = member_sym.name if member_sym is not None else str(sid)
             for edge in ctx.edges.in_edges(sid, kinds=("contains",)):
                 owner_id = edge.source_id
+                if owner_id in excluded_ids:
+                    continue
                 owner_sym = owner_elements.get(owner_id) or ctx.symbols.get(owner_id)
                 if owner_sym is None or owner_sym.kind not in _TYPE_KINDS:
                     continue
@@ -237,8 +251,10 @@ def expand_candidates(
         focus_files = [file_path for _, _, file_path in ranked_files[: cfg.max_focus_files]]
 
         allowed_kinds = _allowed_cluster_kinds(target_tuple)
-        already_claimed = base_set | rollup_added
+        already_claimed = base_set | rollup_added | excluded_ids
         cluster_candidates: dict[int, tuple[float, list[str], str, Element]] = {}
+        neighbor_witnesses: set[int] = set()
+        sibling_witnesses: set[int] = set()
 
         for file_path in focus_files:
             seeds = by_file[file_path]
@@ -268,6 +284,7 @@ def expand_candidates(
                     ):
                         continue
                     cand_score = cfg.cluster_score_decay * seed_score
+                    neighbor_witnesses.add(cand_id)
                     prev_entry = cluster_candidates.get(cand_id)
                     if prev_entry is None or cand_score > prev_entry[0]:
                         cluster_candidates[cand_id] = (cand_score, [seed_name], file_path, cand_sym)
@@ -288,6 +305,7 @@ def expand_candidates(
                     ):
                         continue
                     cand_score = cfg.cluster_score_decay * owner_seed_score
+                    sibling_witnesses.add(cand_id)
                     prev_entry = cluster_candidates.get(cand_id)
                     if prev_entry is None or cand_score > prev_entry[0]:
                         cluster_candidates[cand_id] = (cand_score, [seed_name], file_path, cand_sym)
@@ -313,6 +331,10 @@ def expand_candidates(
             addition_hits[cand_id].append(hit)
             addition_scores[cand_id] = max(addition_scores.get(cand_id, 0.0), cand_score)
             cluster_added.add(cand_id)
+            if cand_id in neighbor_witnesses:
+                cluster_neighbor_added.add(cand_id)
+            if cand_id in sibling_witnesses:
+                cluster_sibling_added.add(cand_id)
 
     if addition_hits:
         additions_frag = Frag(
@@ -333,6 +355,8 @@ def expand_candidates(
         cluster_added_ids=frozenset(cluster_added),
         focus_files=tuple(focus_files),
         addition_scores=addition_scores,
+        cluster_neighbor_ids=frozenset(cluster_neighbor_added),
+        cluster_sibling_ids=frozenset(cluster_sibling_added),
     )
 
 

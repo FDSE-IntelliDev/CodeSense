@@ -155,6 +155,10 @@ def collect_term_hits(
                 field=str(posting.field),
                 score=score,
                 term_weights=((surface.target.casefold(), score),),
+                match_reason=surface.reason,
+                origin_symbol_id=posting.symbol_id,
+                query_term=term.value,
+                projected=False,
             )
             if surface.reason == "subtoken":
                 key = posting.symbol_id, posting.field
@@ -191,6 +195,10 @@ def collect_term_hits(
                         term_weights=tuple(
                             (token, value * scale) for token, value in sorted(by_term.items())
                         ),
+                        match_reason="subtoken",
+                        origin_symbol_id=symbol_id,
+                        query_term=term.value,
+                        projected=False,
                     ),
                     is_subtoken=True,
                     token_details={t: "; ".join(details) for t, details in token_details.items()},

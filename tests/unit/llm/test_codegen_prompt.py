@@ -38,8 +38,21 @@ def test_plain_codegen_prompt_is_unchanged_without_brief_or_probe():
     )
     assert (
         hashlib.sha256(prompt.encode()).hexdigest()
-        == "bb3c2b4f7a10ebea0e6db789cfff198a816a9d7fe9d9cde277891f3e0b43e143"
+        == "2c673c6453baf43ab82e473f2227171c60951fa39c90bba37644d74366019301"
     )
+    # Prompt must not depend on downstream candidate_limit / rerank_pool_limit B.
+    prompt_b50 = _generation_prompt(
+        "Find cache consumers",
+        "demo",
+        symbols=1000,
+        edges=300,
+        judge_enabled=False,
+        languages=("python",),
+        brief=None,
+        probe=None,
+        candidate_limit=50,
+    )
+    assert prompt_b50 == prompt
 
 
 @pytest.mark.parametrize("with_probe", [False, True])
@@ -206,22 +219,26 @@ def test_understanding_is_json_context_in_generate_and_repair(monkeypatch):
         assert context == payload
         assert "Query: original query" in prompt and "never_send_vocab" not in prompt
         assert "advisory" in prompt and "original query" in prompt
-        assert "answer = top(candidates, 20)" in prompt and "**write no imports**" in prompt
+        assert "answer = candidates" in prompt and "**write no imports**" in prompt
     assert "Diagnostic: missing ctx" in prompts[1] and "Previous script:" in prompts[1]
 
 
-def test_codegen_generation_and_repair_always_request_top_twenty(monkeypatch) -> None:
+def test_codegen_generation_and_repair_guide_full_candidates_independent_of_budget(
+    monkeypatch,
+) -> None:
     prompts = []
     monkeypatch.setattr(
         ScriptGenerator, "_ask", lambda self, prompt, **kwargs: prompts.append(prompt)
     )
     generator = ScriptGenerator(LlmConfig(api_key="test"))
-    generator.generate("alloc", "demo", symbols=30, edges=0)
-    generator.repair("alloc", "demo", "bad", "missing ctx", symbols=30, edges=0)
+    generator.generate("alloc", "demo", symbols=30, edges=0, candidate_limit=35)
+    generator.generate("alloc", "demo", symbols=30, edges=0, candidate_limit=80)
+    generator.repair("alloc", "demo", "bad", "missing ctx", symbols=30, edges=0, candidate_limit=50)
+    assert prompts[0] == prompts[1]
     for prompt in prompts:
-        assert "Return the top 20 candidate code elements" in prompt
-        assert "answer = top(candidates, 20)" in prompt
-    assert "missing ctx" in prompts[1]
+        assert "answer = candidates" in prompt
+        assert "Return the top 20" not in prompt
+    assert "missing ctx" in prompts[2]
 
 
 def test_codegen_prompt_documents_project_and_reference_edges() -> None:

@@ -121,11 +121,31 @@ class UnitHit:
     span: tuple[int, int] | None = None
     # Runtime scoring provenance; appended to preserve positional span callers.
     term_weights: tuple[tuple[str, float], ...] = ()
+    # Match/origin provenance retained at runtime for evidence-aware pool selection.
+    match_reason: str = ""
+    origin_symbol_id: int | None = None
+    query_term: str = ""
+    projected: bool = False
 
     def __post_init__(self) -> None:
         """Restore nested tuples after JSON decoding so evidence stays hashable."""
         object.__setattr__(
             self, "term_weights", tuple((token, weight) for token, weight in self.term_weights)
+        )
+
+    @property
+    def core_key(
+        self,
+    ) -> tuple[str, str, str, str, float, tuple[int, int] | None, tuple[tuple[str, float], ...]]:
+        """Legacy 7-field deduplication identity independent of runtime provenance."""
+        return (
+            self.unit,
+            self.signal,
+            self.detail,
+            self.field,
+            self.score,
+            self.span,
+            self.term_weights,
         )
 
     @property
@@ -214,9 +234,42 @@ class Evidence:
         **both reasons have to survive**.
         """
         return Evidence(
-            unit_hits=_dedup(self.unit_hits + other.unit_hits),
+            unit_hits=_dedup_unit_hits(self.unit_hits + other.unit_hits),
             verdicts=_dedup(self.verdicts + other.verdicts),
         )
+
+
+def _provenance_priority(hit: UnitHit) -> tuple[bool, bool, bool]:
+    """Prefer direct, exact, origin-tagged provenance when core hit fields collide."""
+    return (
+        hit.projected,
+        hit.match_reason != "exact",
+        hit.origin_symbol_id is None,
+    )
+
+
+def _dedup_unit_hits(items: tuple[UnitHit, ...]) -> tuple[UnitHit, ...]:
+    """Deduplicate by legacy core fields while retaining the strongest direct provenance.
+
+    Keeping the exact 7-field core key preserves historical ranking scores,
+    cross-unit deduplication, and `_why` ordering bit-for-bit, while ensuring a
+    projected copy never masks a direct match on the same symbol regardless of
+    merge order.
+    """
+    positions: dict[
+        tuple[str, str, str, str, float, tuple[int, int] | None, tuple[tuple[str, float], ...]],
+        int,
+    ] = {}
+    out: list[UnitHit] = []
+    for item in items:
+        key = item.core_key
+        pos = positions.get(key)
+        if pos is None:
+            positions[key] = len(out)
+            out.append(item)
+        elif _provenance_priority(item) < _provenance_priority(out[pos]):
+            out[pos] = item
+    return tuple(out)
 
 
 def _dedup(items: tuple[_T, ...]) -> tuple[_T, ...]:

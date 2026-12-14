@@ -23,6 +23,7 @@ cannot inspect or re-run with one line changed is not much use in research.
 
 from __future__ import annotations
 
+import heapq
 import inspect
 import logging
 import posixpath
@@ -45,7 +46,7 @@ from codesense.ql.expansion import (
     expand_candidates,
     protected_static_select,
 )
-from codesense.ql.frag import Evidence, Frag, Verdict
+from codesense.ql.frag import Element, Evidence, Frag, Verdict
 from codesense.ql.judge import Judge, JudgeItem, NullJudge
 from codesense.ql.operators import (
     boost,
@@ -62,7 +63,7 @@ from codesense.ql.operators import (
 )
 from codesense.ql.operators import project as project_frag
 from codesense.ql.operators import score_of as score_of
-from codesense.ql.operators.select import only
+from codesense.ql.operators.select import element_kinds, only
 from codesense.ql.operators.unit import _match_name, _match_terms
 from codesense.ql.probe import (
     ProbeConcept,
@@ -77,13 +78,22 @@ from codesense.ql.unit import QueryUnit, Term
 
 __all__ = [
     "CODEGEN_ROUTES",
+    "DEFAULT_EXPANSION_MARGIN",
+    "DEFAULT_PIPELINE_VERSION",
+    "DEFAULT_POOL_STRATEGY",
     "DEFAULT_RERANK_MIN_KEEP",
+    "DEFAULT_RERANK_POOL_MARGIN",
+    "PIPELINE_VERSIONS",
+    "UNSET",
+    "CandidateBudgets",
     "CodegenSupplementation",
     "Hit",
     "IntentFallbackPolicy",
     "ROUTES",
     "SearchResult",
+    "collect_pool_suffix",
     "representative_vocabulary",
+    "resolve_candidate_budgets",
     "search",
 ]
 
@@ -93,8 +103,91 @@ Progress = Callable[..., None]
 
 CODEGEN_ROUTES = ("codegen", "ultra-codegen")
 ROUTES = ("codegen", "planned", "lexical", "ultra-codegen")
+# Sentinel distinguishing an omitted budget argument from an explicit default.
+UNSET: Any = object()
+# Stage 1 expansion window margin (W = K + expansion_margin).
+DEFAULT_EXPANSION_MARGIN = 15
+# Independent default margin for Stage 2B rerank pool cap (B = K + 15).
+DEFAULT_RERANK_POOL_MARGIN = 15
+PIPELINE_VERSIONS = ("v1", "v2")
+DEFAULT_PIPELINE_VERSION = "v2"
+DEFAULT_POOL_STRATEGY = "A0"
+ONLINE_POOL_STRATEGIES = ("A0",)
 # A caller-adjustable count floor; it does not guarantee cross-file coverage.
 DEFAULT_RERANK_MIN_KEEP = 10
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateBudgets:
+    """Resolved, decoupled Stage 1 expansion window (W) and Stage 2B pool cap (B)."""
+
+    limit: int
+    expansion_margin: int
+    expansion_window: int
+    rerank_pool_limit: int
+
+
+def _validate_non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def resolve_candidate_budgets(
+    limit: int,
+    *,
+    expansion_margin: object = UNSET,
+    rerank_pool_limit: object = UNSET,
+    pool_margin: object = UNSET,
+) -> CandidateBudgets:
+    """Resolve K, Stage 1 W, and Stage 2B B with strict validation and legacy mapping.
+
+    - ``pool_margin`` is accepted only as a standalone legacy alias mapping to
+      ``expansion_margin = m`` and ``B = K + m``. Combining it with either new
+      budget parameter raises ``ValueError``.
+    - New parameters resolve defaults independently: ``expansion_margin`` never
+      derives ``rerank_pool_limit``.
+    - When ``limit == 0``, effective ``expansion_window`` and
+      ``rerank_pool_limit`` are both 0 after validating explicit inputs.
+    """
+    k = _validate_non_negative_int(limit, "limit")
+    if pool_margin is not UNSET:
+        if expansion_margin is not UNSET or rerank_pool_limit is not UNSET:
+            raise ValueError(
+                "pool_margin cannot be combined with expansion_margin or rerank_pool_limit"
+            )
+        margin = _validate_non_negative_int(pool_margin, "pool_margin")
+        if k == 0:
+            return CandidateBudgets(
+                limit=0, expansion_margin=margin, expansion_window=0, rerank_pool_limit=0
+            )
+        return CandidateBudgets(
+            limit=k,
+            expansion_margin=margin,
+            expansion_window=k + margin,
+            rerank_pool_limit=k + margin,
+        )
+
+    eff_margin = (
+        DEFAULT_EXPANSION_MARGIN
+        if expansion_margin is UNSET
+        else _validate_non_negative_int(expansion_margin, "expansion_margin")
+    )
+    if rerank_pool_limit is UNSET:
+        eff_pool = 0 if k == 0 else k + DEFAULT_RERANK_POOL_MARGIN
+    else:
+        raw_pool = _validate_non_negative_int(rerank_pool_limit, "rerank_pool_limit")
+        if k > 0 and raw_pool < k:
+            raise ValueError(f"rerank_pool_limit ({raw_pool}) must be >= limit ({k})")
+        eff_pool = 0 if k == 0 else raw_pool
+    eff_window = 0 if k == 0 else k + eff_margin
+    return CandidateBudgets(
+        limit=k,
+        expansion_margin=eff_margin,
+        expansion_window=eff_window,
+        rerank_pool_limit=eff_pool,
+    )
+
 
 #: How much vocabulary goes into the prompt. The whole thing does not fit for a
 #: large project, and the tail is mostly typos and one-off locals.
@@ -360,6 +453,7 @@ class CodegenSupplementation:
     attempted: bool
     supplemented_symbol_ids: tuple[int, ...] = ()
     error: str | None = None
+    rejected_symbol_ids: tuple[int, ...] = ()
 
 
 @dataclass
@@ -382,6 +476,7 @@ class SearchResult:
     runtime: dict[str, object] | None = None
     rerank: dict[str, object] | None = None
     pre_rerank_hits: tuple[Hit, ...] = ()
+    pipeline: dict[str, object] | None = None
 
     def __len__(self) -> int:
         return len(self.hits)
@@ -463,11 +558,15 @@ def search(
     enable_probe: bool = True,
     probe_config: ProbeConfig | None = None,
     precomputed_brief: RetrievalBrief | None = None,
-    pool_margin: int = 15,
+    expansion_margin: object = UNSET,
+    rerank_pool_limit: object = UNSET,
+    pool_margin: object = UNSET,
     enable_candidate_expansion: bool = True,
     rerank: bool = False,
     rerank_min_keep: int = DEFAULT_RERANK_MIN_KEEP,
     source_root: Path | None = None,
+    candidate_pipeline_version: str = DEFAULT_PIPELINE_VERSION,
+    pool_strategy: str = DEFAULT_POOL_STRATEGY,
 ) -> SearchResult:
     """Run a query.
 
@@ -492,17 +591,30 @@ def search(
     index probe. ``precomputed_brief`` skips its first model stage, so paired
     experiments can reuse an identical typed brief without mutating it.
 
-    ``pool_margin`` keeps extra candidates (`limit + pool_margin`) for Stage 1
-    structural expansion (`enable_candidate_expansion`) and optional Stage 2B
-    LLM snippet reranking (`rerank`, off by default).
+    ``expansion_margin`` controls Stage 1 structural expansion window
+    (``W = limit + expansion_margin``) independently from ``rerank_pool_limit``
+    (``B``, Stage 2B S6 pool cap). ``pool_margin`` is retained only as a
+    standalone legacy alias mapping to ``expansion_margin = m, B = K + m``.
 
     """
     if route not in ROUTES:
         raise ValueError(f"route must be one of {ROUTES}, got {route!r}")
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
-        raise ValueError(f"{route} limit must be a non-negative integer")
-    if isinstance(pool_margin, bool) or not isinstance(pool_margin, int) or pool_margin < 0:
-        raise ValueError("pool_margin must be a non-negative integer")
+    if candidate_pipeline_version not in PIPELINE_VERSIONS:
+        raise ValueError(
+            f"candidate_pipeline_version must be one of {PIPELINE_VERSIONS}, "
+            f"got {candidate_pipeline_version!r}"
+        )
+    if pool_strategy not in ONLINE_POOL_STRATEGIES:
+        raise ValueError(
+            f"online search supports pool_strategy in {ONLINE_POOL_STRATEGIES}, "
+            f"got {pool_strategy!r}"
+        )
+    budgets = resolve_candidate_budgets(
+        limit,
+        expansion_margin=expansion_margin,
+        rerank_pool_limit=rerank_pool_limit,
+        pool_margin=pool_margin,
+    )
     if not isinstance(enable_candidate_expansion, bool):
         raise ValueError("enable_candidate_expansion must be a bool")
     if not isinstance(rerank, bool):
@@ -515,7 +627,6 @@ def search(
         raise ValueError("rerank_min_keep must be a non-negative integer")
     if max_codegen_repairs < 0:
         raise ValueError("max_codegen_repairs must be non-negative")
-    pool_limit = limit + pool_margin if limit > 0 else 0
     started = time.perf_counter()
     progress: Progress | None = _write_progress if trace else None
     _notify(
@@ -621,12 +732,18 @@ def search(
         "planned": _planned,
         "lexical": _lexical,
     }[route]
+    trailing_top_info: dict[str, object] = {}
     if route in CODEGEN_ROUTES:
-        runner = partial(
-            runner,
-            max_repairs=max_codegen_repairs,
-            candidate_limit=max(CODEGEN_CANDIDATE_LIMIT, pool_limit),
-        )
+        codegen_kwargs: dict[str, Any] = {
+            "max_repairs": max_codegen_repairs,
+            "pipeline_version": candidate_pipeline_version,
+            "trailing_top_out": trailing_top_info,
+        }
+        if candidate_pipeline_version == "v1":
+            codegen_kwargs["candidate_limit"] = max(
+                CODEGEN_CANDIDATE_LIMIT, budgets.expansion_window
+            )
+        runner = partial(runner, **codegen_kwargs)
         if brief is not None:
             runner = partial(runner, brief=brief, probe=probe)
     _notify(progress, "route.start", route=route)
@@ -757,6 +874,14 @@ def search(
         candidates=before_target,
         actual=len(frag),
     )
+    public_intent_rejected: frozenset[int] = frozenset()
+    public_intent_stats: dict[str, object] = {
+        "triggered": False,
+        "before_count": len(frag),
+        "submitted_count": 0,
+        "after_count": len(frag),
+        "rejected_count": 0,
+    }
     if judge:
         if isinstance(ctx.judge, NullJudge):
             _notify(progress, "intent.fallback.skip", reason="no semantic judge configured")
@@ -780,7 +905,7 @@ def search(
                 )
                 _notify(progress, "operator.start", name="intent", candidates=before_judge)
                 judged_started = time.perf_counter()
-                frag, notes = _judge(
+                frag, notes, public_intent_rejected, public_intent_stats = _judge(
                     frag,
                     query,
                     ctx,
@@ -802,7 +927,7 @@ def search(
                     submitted=(
                         judge_cache.submitted - submitted_before
                         if judge_cache is not None
-                        else len(top(frag, intent_fallback.max_items))
+                        else int(public_intent_stats["submitted_count"])
                     ),
                     elapsed=time.perf_counter() - judged_started,
                 )
@@ -814,59 +939,33 @@ def search(
             "requested target is a lexical approximation; relation semantics were not verified",
         ]
 
-    expanded: ExpandedPool | None = None
-    expansion_config = ExpansionConfig(pool_margin=pool_margin)
-    # Keep lexical as the unmodified baseline floor: skip both Stage 1 expansion
-    # and Stage 2 static/LLM reranking so it follows the original search flow.
-    if enable_candidate_expansion and route != "lexical" and limit > 0 and len(frag):
-        expanded = expand_candidates(
-            frag,
-            ctx,
-            limit=limit,
-            target=effective_target,
-            config=expansion_config,
-        )
-    if expanded is not None and (expanded.rollup_added_ids or expanded.cluster_added_ids):
-        selected_ids = protected_static_select(
-            expanded,
-            ctx,
-            limit=limit,
-            target=effective_target,
-            config=expansion_config,
-        )
-        hits = _materialise_ordered(
-            expanded.frag,
-            selected_ids,
-            ctx=ctx,
-            target=effective_target,
-            score_overrides=expanded.addition_scores,
-            base_scores=expanded.base_scores,
-        )
-    else:
-        hits = _rank(frag, limit, ctx=ctx, target=effective_target)
-
-    # Fill a starved codegen/ultra-codegen pool (< limit) before optional
-    # Stage 2B rerank so the reranker can both promote recovered backfill hits
-    # and prune backfill noise. Non-starved pools (len(hits) >= limit) skip
-    # lexical work inside _backfill_codegen with attempted=False.
-    supplementation: CodegenSupplementation | None = None
-    if route in CODEGEN_ROUTES:
-        hits, supplementation, backfill_notes = _backfill_codegen(
-            hits,
-            query,
-            ctx,
-            project=project,
-            vocabulary=vocabulary,
-            target=effective_target,
-            limit=limit,
-            judge=judge,
-            progress=progress,
-        )
-        notes = [*notes, *backfill_notes]
+    bundle = finalize_deterministic_candidates(
+        frag,
+        ctx=ctx,
+        query=query,
+        route=route,
+        target=effective_target,
+        limit=budgets.limit,
+        expansion_margin=budgets.expansion_margin,
+        rerank_pool_limit=budgets.rerank_pool_limit,
+        enable_candidate_expansion=enable_candidate_expansion,
+        project=project,
+        vocabulary=vocabulary,
+        judge=judge,
+        progress=progress,
+        build_pool=rerank and llm is not None,
+        pipeline_version=candidate_pipeline_version,
+        pool_strategy=pool_strategy,
+        excluded_ids=public_intent_rejected,
+    )
+    expanded = bundle.expanded
+    hits = list(bundle.final_hits)
+    supplementation = bundle.supplementation
+    notes = [*notes, *bundle.notes]
 
     rerank_record: dict[str, object] | None = None
     pre_rerank_hits: tuple[Hit, ...] = ()
-    if rerank and route != "lexical" and limit > 0 and hits:
+    if rerank and route != "lexical" and budgets.limit > 0 and hits:
         pre_rerank_hits = tuple(hits)
         if llm is None:
             rerank_record = {
@@ -892,12 +991,14 @@ def search(
                 ctx=ctx,
                 target=effective_target,
                 llm=llm,
-                limit=limit,
-                pool_limit=pool_limit,
+                limit=budgets.limit,
+                pool_limit=budgets.rerank_pool_limit,
+                ordered_ids=bundle.rerank_pool_ids,
                 min_keep=rerank_min_keep,
                 backfill_ids=backfill_ids,
                 source_root=source_root,
                 progress=progress,
+                candidate_view=bundle.candidate_view,
             )
             notes = [*notes, *rerank_notes]
 
@@ -921,6 +1022,19 @@ def search(
                 f"{len(returned)} affected files returned; recovered results may be incomplete"
             ),
         ]
+    pipeline_meta: dict[str, object] = {
+        "candidate_pipeline_version": candidate_pipeline_version,
+        "pool_strategy": pool_strategy,
+        "enable_candidate_expansion": enable_candidate_expansion,
+        "limit": budgets.limit,
+        "expansion_margin": budgets.expansion_margin,
+        "expansion_window": budgets.expansion_window,
+        "rerank_pool_limit": budgets.rerank_pool_limit,
+        "effective_target": list(effective_target),
+        "public_intent": public_intent_stats,
+    }
+    if trailing_top_info:
+        pipeline_meta["trailing_top"] = dict(trailing_top_info)
     _notify(progress, "search.done", route=route, hits=len(hits), elapsed=elapsed)
     return SearchResult(
         query=query,
@@ -934,6 +1048,7 @@ def search(
         understanding=understanding_record,
         rerank=rerank_record,
         pre_rerank_hits=pre_rerank_hits,
+        pipeline=pipeline_meta,
     )
 
 
@@ -948,6 +1063,7 @@ def _backfill_codegen(
     limit: int,
     judge: bool,
     progress: Progress | None,
+    excluded_ids: frozenset[int] = frozenset(),
 ) -> tuple[list[Hit], CodegenSupplementation, list[str]]:
     """Append one lexical batch without rerunning or replacing primary results."""
     primary = tuple(primary_hits)
@@ -969,12 +1085,12 @@ def _backfill_codegen(
             progress,
         )
         lexical = _enforce_target(lexical, ctx, target, progress=progress)
-        seen_ids = {hit.symbol_id for hit in primary}
+        seen_ids = {hit.symbol_id for hit in primary} | set(excluded_ids)
         seen_files = {
             posixpath.normpath(hit.file.replace("\\", "/")) for hit in primary if hit.kind == "file"
         }
         additions: list[Hit] = []
-        # Rank the complete lexical pool once; duplicates must not consume slots.
+        # Rank the complete lexical pool once; duplicates and rejected IDs must not consume slots.
         for hit in _rank(lexical, len(lexical), ctx=ctx, target=target):
             file_key = posixpath.normpath(hit.file.replace("\\", "/"))
             if hit.symbol_id in seen_ids or (hit.kind == "file" and file_key in seen_files):
@@ -985,6 +1101,7 @@ def _backfill_codegen(
             additions.append(hit)
             if len(additions) >= missing:
                 break
+        rejected_ids: tuple[int, ...] = ()
         if judge and additions:
             if isinstance(ctx.judge, NullJudge):
                 _notify(
@@ -1001,12 +1118,16 @@ def _backfill_codegen(
                     max_items=missing,
                     batch_size=len(additions),
                 )
+                rejected_ids = tuple(
+                    hit.symbol_id for hit in additions if hit.symbol_id not in accepted.nodes
+                )
                 additions = [hit for hit in additions if hit.symbol_id in accepted.nodes]
         hits = [replace(hit, rank=rank) for rank, hit in enumerate((*primary, *additions), 1)]
         state = CodegenSupplementation(
             primary,
             attempted=True,
             supplemented_symbol_ids=tuple(hit.symbol_id for hit in additions),
+            rejected_symbol_ids=rejected_ids,
         )
         _notify(progress, "codegen.backfill.done", added=len(additions), actual=len(hits))
         return (
@@ -1159,28 +1280,227 @@ def _materialise_ordered(
     return found
 
 
-def _rerank_snippets(
-    query: str,
-    *,
-    static_hits: Sequence[Hit],
-    frag: Frag,
-    expanded: ExpandedPool | None,
-    ctx: EvalContext,
-    target: tuple[str, ...],
-    llm: Any,
-    limit: int,
-    pool_limit: int,
-    min_keep: int,
-    backfill_ids: frozenset[int] = frozenset(),
-    source_root: Path | None,
-    progress: Progress | None,
-) -> tuple[list[Hit], dict[str, object], list[str]]:
-    """Run Stage 2B listwise LLM snippet reranking with safe static fallback."""
-    from codesense.llm.rerank import RerankCandidate, SnippetReranker
-    from codesense.source.snippets import SnippetReader
+@dataclass(frozen=True, slots=True)
+class RerankPoolEntry:
+    candidate_id: int
+    symbol_id: int
+    source: str
+    hit: Hit
+    sources: tuple[str, ...] = ()
+    raw_score: float = 0.0
 
-    started = time.perf_counter()
-    _notify(progress, "rerank.start", pool_limit=pool_limit)
+
+class CandidatePoolView:
+    """Shared read-only lookup across S5 hits, full legal S, and expanded S3.
+
+    Allows Stage 2B pool building, snippet reading, ``_why`` rendering,
+    post-rerank materialisation, and offline freeze exports to access out-of-
+    window candidates in ``S - S3`` without copying ``S`` or losing symbols.
+    """
+
+    def __init__(
+        self,
+        *,
+        enforced_frag: Frag,
+        expanded: ExpandedPool | None,
+        static_hits: Sequence[Hit],
+        backfill_ids: frozenset[int],
+        ctx: EvalContext,
+        target: tuple[str, ...],
+    ) -> None:
+        self.enforced_frag = enforced_frag
+        self.expanded = expanded
+        self.static_by_id: dict[int, Hit] = {hit.symbol_id: hit for hit in static_hits}
+        self.backfill_ids = backfill_ids
+        self.ctx = ctx
+        self.target = target
+        self._options = _ranking_options(ctx, target)
+        self._extra_elements: dict[int, Element] = {}
+        self._suffix_scores: dict[int, float] = {}
+
+    def ensure_elements(self, symbol_ids: Sequence[int]) -> None:
+        """Batch-fetch metadata only for selected IDs absent from S and S3."""
+        exp_nodes = self.expanded.frag.nodes if self.expanded is not None else None
+        missing = [
+            sid
+            for sid in symbol_ids
+            if sid not in self.enforced_frag.nodes
+            and (exp_nodes is None or sid not in exp_nodes)
+            and sid not in self._extra_elements
+        ]
+        if missing:
+            self._extra_elements.update(self.ctx.symbols.get_many(missing))
+
+    def element(self, symbol_id: int) -> Element | None:
+        el = self.enforced_frag.nodes.get(symbol_id)
+        if el is not None:
+            return el
+        if self.expanded is not None:
+            el = self.expanded.frag.nodes.get(symbol_id)
+            if el is not None:
+                return el
+        el = self._extra_elements.get(symbol_id)
+        if el is not None:
+            return el
+        el = self.ctx.symbols.get(symbol_id)
+        if el is not None:
+            self._extra_elements[symbol_id] = el
+        return el
+
+    def evidence(self, symbol_id: int) -> Evidence:
+        """Return deduplicated evidence from S, S3, or both without mutating Frags."""
+        in_s = symbol_id in self.enforced_frag.nodes
+        in_s3 = self.expanded is not None and symbol_id in self.expanded.frag.nodes
+        if in_s and in_s3:
+            assert self.expanded is not None
+            if symbol_id in self.expanded.base_scores:
+                # Base-window nodes in S3 already merged S evidence with additions.
+                return self.expanded.frag.evidence_for(symbol_id)
+            return self.enforced_frag.evidence_for(symbol_id).merge(
+                self.expanded.frag.evidence_for(symbol_id)
+            )
+        if in_s:
+            return self.enforced_frag.evidence_for(symbol_id)
+        if in_s3:
+            assert self.expanded is not None
+            return self.expanded.frag.evidence_for(symbol_id)
+        return Evidence()
+
+    def why(self, symbol_id: int) -> str:
+        if symbol_id in self.backfill_ids and symbol_id in self.static_by_id:
+            return self.static_by_id[symbol_id].why
+        element = self.element(symbol_id)
+        return _why_from_evidence(element, self.evidence(symbol_id))
+
+    def sources(self, symbol_id: int) -> tuple[str, ...]:
+        """Return all contributing sources; dual-source IDs keep both tags."""
+        if symbol_id in self.backfill_ids:
+            return ("backfill",)
+        tags: list[str] = []
+        if symbol_id in self.enforced_frag.nodes:
+            tags.append("base")
+        if self.expanded is not None:
+            if symbol_id in self.expanded.rollup_added_ids:
+                tags.append("rollup")
+            if symbol_id in self.expanded.cluster_added_ids:
+                tags.append("cluster")
+        return tuple(tags) if tags else ("base",)
+
+    def primary_source(self, symbol_id: int) -> str:
+        return _candidate_source(symbol_id, self.expanded, self.backfill_ids)
+
+    def suffix_score(self, symbol_id: int) -> float:
+        """Unrounded competitive base score for S6 suffix candidates.
+
+        Symbols present in both S and expansion additions take max(S, addition)
+        rather than summing the two channels.
+        """
+        cached = self._suffix_scores.get(symbol_id)
+        if cached is not None:
+            return cached
+        s_score: float | None = None
+        if symbol_id in self.enforced_frag.nodes:
+            if self.expanded is not None and symbol_id in self.expanded.base_scores:
+                s_score = self.expanded.base_scores[symbol_id]
+            else:
+                s_score = rank_score(self.enforced_frag, symbol_id, **self._options)
+        add_score: float | None = None
+        if self.expanded is not None and symbol_id in self.expanded.addition_scores:
+            add_score = self.expanded.addition_scores[symbol_id]
+        if s_score is not None and add_score is not None:
+            score = max(s_score, add_score)
+        elif s_score is not None:
+            score = s_score
+        elif add_score is not None:
+            score = add_score
+        else:
+            score = 0.0
+        self._suffix_scores[symbol_id] = score
+        return score
+
+    def raw_score(self, symbol_id: int) -> float:
+        """Exact unrounded score (static score for S5 prefix, suffix_score otherwise)."""
+        if symbol_id in self.static_by_id:
+            if self.expanded is not None and symbol_id in self.expanded.base_scores:
+                return self.expanded.base_scores[symbol_id]
+            if self.expanded is not None and symbol_id in self.expanded.addition_scores:
+                return self.expanded.addition_scores[symbol_id]
+            if symbol_id in self.enforced_frag.nodes:
+                return rank_score(self.enforced_frag, symbol_id, **self._options)
+            return self.static_by_id[symbol_id].score
+        return self.suffix_score(symbol_id)
+
+    def materialise_ordered(self, ordered_ids: Sequence[int]) -> list[Hit]:
+        """Materialise ranked Hits across S5, S3, and out-of-window S candidates."""
+        self.ensure_elements(ordered_ids)
+        found: list[Hit] = []
+        for rank, symbol_id in enumerate(ordered_ids, 1):
+            static_hit = self.static_by_id.get(symbol_id)
+            if static_hit is not None:
+                found.append(replace(static_hit, rank=rank))
+                continue
+            element = self.element(symbol_id)
+            if element is None:
+                continue
+            found.append(
+                Hit(
+                    rank=rank,
+                    symbol_id=symbol_id,
+                    name=element.name,
+                    kind=element.kind,
+                    file=element.file,
+                    line=element.span[0] if element.span else 0,
+                    score=round(self.suffix_score(symbol_id), 4),
+                    why=self.why(symbol_id),
+                    container=element.container,
+                    qualified_name=element.qualified_name,
+                    language=element.language,
+                    parse_status=element.parse_status,
+                )
+            )
+        return found
+
+
+@dataclass(frozen=True, slots=True)
+class DeterministicStageBundle:
+    """Shared snapshots after target enforcement and optional intent judging."""
+
+    target: tuple[str, ...]
+    enforced_frag: Frag
+    expanded: ExpandedPool | None
+    static_hits: tuple[Hit, ...]
+    final_hits: tuple[Hit, ...]
+    supplementation: CodegenSupplementation | None
+    rerank_pool_ids: tuple[int, ...]
+    rerank_pool_entries: tuple[RerankPoolEntry, ...]
+    notes: tuple[str, ...]
+    candidate_view: CandidatePoolView | None = None
+    excluded_ids: frozenset[int] = frozenset()
+    pool_diagnostics: Mapping[str, object] | None = None
+
+
+def _matches_target(element: Element, target: tuple[str, ...]) -> bool:
+    """Re-verify hard target contract before admitting any suffix candidate into S6."""
+    if not target:
+        return element.kind != "file"
+    allowed = element_kinds(target)
+    return allowed is None or element.kind in allowed
+
+
+def _candidate_source(sid, expanded, backfill_ids):
+    if sid in backfill_ids:
+        return "backfill"
+    if expanded and sid in expanded.rollup_added_ids:
+        return "rollup"
+    if expanded and sid in expanded.cluster_added_ids:
+        return "cluster"
+    return "base"
+
+
+def _build_rerank_pool_ids(static_hits, frag, expanded, *, ctx, target, pool_limit) -> list[int]:
+    """V1 pool builder: preserve static prefix and fill spare slots from expanded/base frag."""
+    if len(static_hits) >= pool_limit:
+        return [h.symbol_id for h in static_hits[:pool_limit]]
     options = _ranking_options(ctx, target)
     # Build ordered pre-screened pool up to pool_limit: static Top-K first, then
     # remaining expanded/base candidates sorted by static score.
@@ -1208,26 +1528,350 @@ def _rerank_snippets(
         ordered_ids.append(sid)
         seen.add(sid)
 
+    return ordered_ids
+
+
+def collect_pool_suffix(
+    view: CandidatePoolView,
+    prefix_ids: Sequence[int],
+    *,
+    target: tuple[str, ...],
+    excluded_ids: frozenset[int] = frozenset(),
+) -> tuple[list[int], dict[int, float]]:
+    """Collect deduplicated legal suffix candidates from ``(S ∪ S3) − prefix_ids`` and score them.
+
+    Shared by online V2 ``A0`` pool construction and offline candidate-pool
+    experiments so both paths enumerate the exact same legal universe and
+    unrounded dual-source scores.
+    """
+    seen = set(prefix_ids)
+    suffix_ids: list[int] = []
+    suffix_scores: dict[int, float] = {}
+    expanded = view.expanded
+
+    def consider(sid: int, element: Element) -> None:
+        if sid in seen or sid in excluded_ids:
+            return
+        if not _matches_target(element, target):
+            return
+        seen.add(sid)
+        suffix_ids.append(sid)
+        suffix_scores[sid] = view.suffix_score(sid)
+
+    for sid, element in view.enforced_frag.nodes.items():
+        consider(sid, element)
+    if expanded is not None:
+        for sid, element in expanded.frag.nodes.items():
+            consider(sid, element)
+    return suffix_ids, suffix_scores
+
+
+def _build_v2_rerank_pool_ids(
+    static_hits: Sequence[Hit],
+    view: CandidatePoolView,
+    *,
+    target: tuple[str, ...],
+    pool_limit: int,
+    excluded_ids: frozenset[int] = frozenset(),
+    pool_selector: Callable[..., tuple[list[int], Mapping[str, object] | None]] | None = None,
+) -> tuple[list[int], Mapping[str, object] | None]:
+    """V2 pool builder: lock S5 verbatim, then select suffix from (S ∪ S3) − S5.
+
+    A0 uses a bounded heap (O(N log(B-K))) instead of sorting the full tail.
+    Offline P1 experiments can inject ``pool_selector`` for A1..A5 while keeping
+    identical S5 prefix, legal suffix universe, and base scores.
+    """
+    if pool_limit <= 0:
+        return [], None
+    prefix_ids = [hit.symbol_id for hit in static_hits[:pool_limit]]
+    if len(prefix_ids) >= pool_limit:
+        return prefix_ids, None
+
+    suffix_ids, suffix_scores = collect_pool_suffix(
+        view, prefix_ids, target=target, excluded_ids=excluded_ids
+    )
+    if not suffix_ids:
+        return prefix_ids, None
+
+    if pool_selector is not None:
+        return pool_selector(
+            prefix_ids=prefix_ids,
+            suffix_ids=suffix_ids,
+            suffix_scores=suffix_scores,
+            view=view,
+            pool_limit=pool_limit,
+        )
+
+    needed = pool_limit - len(prefix_ids)
+    chosen = heapq.nsmallest(needed, suffix_ids, key=lambda sid: (-suffix_scores[sid], sid))
+    return [*prefix_ids, *chosen], None
+
+
+def finalize_deterministic_candidates(
+    frag: Frag,
+    *,
+    ctx: EvalContext,
+    query: str,
+    route: str,
+    target: tuple[str, ...],
+    limit: int,
+    pool_margin: object = UNSET,
+    expansion_margin: object = UNSET,
+    rerank_pool_limit: object = UNSET,
+    enable_candidate_expansion: bool = True,
+    project: str = "",
+    vocabulary: Sequence[tuple[str, int]] = (),
+    judge: bool = False,
+    progress: Progress | None = None,
+    materialize_rerank_pool: bool = False,
+    build_pool: bool = True,
+    pipeline_version: str = DEFAULT_PIPELINE_VERSION,
+    pool_strategy: str = DEFAULT_POOL_STRATEGY,
+    excluded_ids: frozenset[int] = frozenset(),
+    pool_selector: Callable[..., tuple[list[int], Mapping[str, object] | None]] | None = None,
+) -> DeterministicStageBundle:
+    """Expand, select and backfill once. Skip pool sorting for static online queries."""
+    if pipeline_version not in PIPELINE_VERSIONS:
+        raise ValueError(
+            f"pipeline_version must be one of {PIPELINE_VERSIONS}, got {pipeline_version!r}"
+        )
+    budgets = resolve_candidate_budgets(
+        limit,
+        expansion_margin=expansion_margin,
+        rerank_pool_limit=rerank_pool_limit,
+        pool_margin=pool_margin,
+    )
+    _ = pool_strategy  # Validated by caller; offline experiments inject pool_selector.
+
+    # Guard against any excluded IDs slipping through pre-built fragments.
+    working_frag = (
+        frag.induced(sid for sid in frag.nodes if sid not in excluded_ids)
+        if excluded_ids and frag
+        else frag
+    )
+
+    expanded: ExpandedPool | None = None
+    expansion_config = ExpansionConfig(pool_margin=budgets.expansion_margin)
+    # Keep lexical as the unmodified baseline floor: skip both Stage 1 expansion
+    # and Stage 2 static/LLM reranking so it follows the original search flow.
+    if (
+        enable_candidate_expansion
+        and route != "lexical"
+        and budgets.limit > 0
+        and len(working_frag)
+    ):
+        expanded = expand_candidates(
+            working_frag,
+            ctx,
+            limit=budgets.limit,
+            target=target,
+            config=expansion_config,
+            excluded_ids=excluded_ids,
+        )
+    if budgets.limit == 0:
+        hits: list[Hit] = []
+    elif expanded is not None and (expanded.rollup_added_ids or expanded.cluster_added_ids):
+        selected_ids = protected_static_select(
+            expanded,
+            ctx,
+            limit=budgets.limit,
+            target=target,
+            config=expansion_config,
+        )
+        hits = _materialise_ordered(
+            expanded.frag,
+            selected_ids,
+            ctx=ctx,
+            target=target,
+            score_overrides=expanded.addition_scores,
+            base_scores=expanded.base_scores,
+        )
+    else:
+        hits = _rank(working_frag, budgets.limit, ctx=ctx, target=target)
+
+    # Fill a starved codegen/ultra-codegen pool (< limit) before optional
+    # Stage 2B rerank so the reranker can both promote recovered backfill hits
+    # and prune backfill noise. Non-starved pools (len(hits) >= limit) skip
+    # lexical work inside _backfill_codegen with attempted=False.
+    static_hits = tuple(hits)
+    backfill_notes: list[str] = []
+    supplementation: CodegenSupplementation | None = None
+    if route in CODEGEN_ROUTES and budgets.limit > 0:
+        hits, supplementation, backfill_notes = _backfill_codegen(
+            hits,
+            query,
+            ctx,
+            project=project,
+            vocabulary=vocabulary,
+            target=target,
+            limit=budgets.limit,
+            judge=judge,
+            progress=progress,
+            excluded_ids=excluded_ids,
+        )
+    elif route in CODEGEN_ROUTES and budgets.limit == 0:
+        supplementation = CodegenSupplementation((), attempted=False)
+
+    effective_excluded = (
+        excluded_ids | frozenset(supplementation.rejected_symbol_ids)
+        if supplementation is not None and supplementation.rejected_symbol_ids
+        else excluded_ids
+    )
+    final_hits = tuple(hits)
+    backfill_ids = (
+        frozenset(supplementation.supplemented_symbol_ids)
+        if supplementation is not None
+        else frozenset()
+    )
+
+    ids: tuple[int, ...] = ()
+    entries: tuple[RerankPoolEntry, ...] = ()
+    candidate_view: CandidatePoolView | None = None
+    pool_diagnostics: Mapping[str, object] | None = None
+    if (
+        route != "lexical"
+        and budgets.limit > 0
+        and final_hits
+        and (build_pool or materialize_rerank_pool)
+    ):
+        if pipeline_version == "v1":
+            pool_frag = expanded.frag if expanded is not None else working_frag
+            ids = tuple(
+                _build_rerank_pool_ids(
+                    final_hits,
+                    pool_frag,
+                    expanded,
+                    ctx=ctx,
+                    target=target,
+                    pool_limit=budgets.rerank_pool_limit,
+                )
+            )
+            if materialize_rerank_pool:
+                pool_hits = _materialise_ordered(
+                    pool_frag,
+                    ids,
+                    ctx=ctx,
+                    target=target,
+                    score_overrides=expanded.addition_scores if expanded else None,
+                    base_scores=expanded.base_scores if expanded else None,
+                    fallback_hits={h.symbol_id: h for h in final_hits},
+                )
+                entries = tuple(
+                    RerankPoolEntry(
+                        h.rank,
+                        h.symbol_id,
+                        _candidate_source(h.symbol_id, expanded, backfill_ids),
+                        h,
+                        sources=(_candidate_source(h.symbol_id, expanded, backfill_ids),),
+                        raw_score=h.score,
+                    )
+                    for h in pool_hits
+                )
+        else:
+            candidate_view = CandidatePoolView(
+                enforced_frag=working_frag,
+                expanded=expanded,
+                static_hits=final_hits,
+                backfill_ids=backfill_ids,
+                ctx=ctx,
+                target=target,
+            )
+            ordered, pool_diagnostics = _build_v2_rerank_pool_ids(
+                final_hits,
+                candidate_view,
+                target=target,
+                pool_limit=budgets.rerank_pool_limit,
+                excluded_ids=effective_excluded,
+                pool_selector=pool_selector,
+            )
+            ids = tuple(ordered)
+            if materialize_rerank_pool:
+                pool_hits = candidate_view.materialise_ordered(ids)
+                entries = tuple(
+                    RerankPoolEntry(
+                        h.rank,
+                        h.symbol_id,
+                        candidate_view.primary_source(h.symbol_id),
+                        h,
+                        sources=candidate_view.sources(h.symbol_id),
+                        raw_score=candidate_view.raw_score(h.symbol_id),
+                    )
+                    for h in pool_hits
+                )
+    return DeterministicStageBundle(
+        target,
+        working_frag,
+        expanded,
+        static_hits,
+        final_hits,
+        supplementation,
+        ids,
+        entries,
+        tuple(backfill_notes),
+        candidate_view=candidate_view,
+        excluded_ids=effective_excluded,
+        pool_diagnostics=pool_diagnostics,
+    )
+
+
+def _rerank_snippets(
+    query: str,
+    *,
+    static_hits: Sequence[Hit],
+    frag: Frag,
+    expanded: ExpandedPool | None,
+    ctx: EvalContext,
+    target: tuple[str, ...],
+    llm: Any,
+    limit: int,
+    pool_limit: int,
+    min_keep: int,
+    ordered_ids: Sequence[int] | None = None,
+    backfill_ids: frozenset[int] = frozenset(),
+    source_root: Path | None,
+    progress: Progress | None,
+    candidate_view: CandidatePoolView | None = None,
+) -> tuple[list[Hit], dict[str, object], list[str]]:
+    """Run Stage 2B listwise LLM snippet reranking with safe static fallback."""
+    from codesense.llm.rerank import RerankCandidate, SnippetReranker
+    from codesense.source.snippets import SnippetReader
+
+    started = time.perf_counter()
+    _notify(progress, "rerank.start", pool_limit=pool_limit)
+    if ordered_ids is None:
+        ordered_ids = _build_rerank_pool_ids(
+            static_hits, frag, expanded, ctx=ctx, target=target, pool_limit=pool_limit
+        )
+
     reader = SnippetReader(source_root)
-    rollup_ids = expanded.rollup_added_ids if expanded is not None else frozenset()
-    cluster_ids = expanded.cluster_added_ids if expanded is not None else frozenset()
     static_by_id = {hit.symbol_id: hit for hit in static_hits}
-    # Batch-fetch Element metadata for pre-rerank backfilled symbols absent from frag.
-    missing_ids = [sid for sid in ordered_ids if sid not in frag.nodes]
-    extra_elements = ctx.symbols.get_many(missing_ids) if missing_ids else {}
+    if candidate_view is not None:
+        candidate_view.ensure_elements(ordered_ids)
+        extra_elements: dict[int, Element] = {}
+    else:
+        # Batch-fetch Element metadata for pre-rerank backfilled symbols absent from frag.
+        missing_ids = [sid for sid in ordered_ids if sid not in frag.nodes]
+        extra_elements = ctx.symbols.get_many(missing_ids) if missing_ids else {}
     candidates: list[RerankCandidate] = []
     for index, sid in enumerate(ordered_ids, 1):
-        element = frag.nodes.get(sid) or extra_elements.get(sid)
+        element = (
+            candidate_view.element(sid)
+            if candidate_view is not None
+            else (frag.nodes.get(sid) or extra_elements.get(sid))
+        )
         if element is None:
             continue
         start_line = element.span[0] if element.span else 0
         end_line = element.span[1] if element.span else start_line
-        if sid in backfill_ids:
-            source = "backfill"
-            evidence = static_by_id[sid].why if sid in static_by_id else ""
+        if candidate_view is not None:
+            source = candidate_view.primary_source(sid)
+            evidence = candidate_view.why(sid)
         else:
-            source = "rollup" if sid in rollup_ids else "cluster" if sid in cluster_ids else "base"
-            evidence = _why(frag, sid)
+            source = _candidate_source(sid, expanded, backfill_ids)
+            if source == "backfill":
+                evidence = static_by_id[sid].why if sid in static_by_id else ""
+            else:
+                evidence = _why(frag, sid)
         candidates.append(
             RerankCandidate(
                 candidate_id=index,
@@ -1309,15 +1953,18 @@ def _rerank_snippets(
                 topped_up_count += 1
         status = "completed_topped_up"
 
-    reranked_hits = _materialise_ordered(
-        frag,
-        selected_ids,
-        ctx=ctx,
-        target=target,
-        score_overrides=expanded.addition_scores if expanded is not None else None,
-        base_scores=expanded.base_scores if expanded is not None else None,
-        fallback_hits=static_by_id,
-    )
+    if candidate_view is not None:
+        reranked_hits = candidate_view.materialise_ordered(selected_ids)
+    else:
+        reranked_hits = _materialise_ordered(
+            frag,
+            selected_ids,
+            ctx=ctx,
+            target=target,
+            score_overrides=expanded.addition_scores if expanded is not None else None,
+            base_scores=expanded.base_scores if expanded is not None else None,
+            fallback_hits=static_by_id,
+        )
     annotated: list[Hit] = []
     for hit in reranked_hits:
         note = reasons.get(hit.symbol_id)
@@ -1381,21 +2028,25 @@ def _rank(
     return found
 
 
+def _why_from_evidence(element: Element | None, evidence: Evidence) -> str:
+    """Format the strongest few pieces of evidence without requiring a single Frag."""
+    # Skip the summary hit: it repeats the unit's total, which is already the
+    # score column, and would push out the detail that explains it.
+    detailed = [h for h in evidence.unit_hits if h.signal != Evidence.COMBINED]
+    parts = [f"{h.detail}@{h.field}" for h in sorted(detailed, key=lambda h: -h.score)[:3]]
+    parts += [f"{v.label}:{v.reason}" for v in evidence.verdicts[:1]]
+    if element is not None and element.parse_status == "recovered":
+        parts.append("recovered parse")
+    return ", ".join(parts)
+
+
 def _why(frag: Frag, symbol_id: int) -> str:
     """The strongest few pieces of evidence, as text.
 
     Truncated deliberately: a symbol matched by 25 terms would otherwise
     produce a line nobody reads.
     """
-    evidence = frag.evidence_for(symbol_id)
-    # Skip the summary hit: it repeats the unit's total, which is already the
-    # score column, and would push out the detail that explains it.
-    detailed = [h for h in evidence.unit_hits if h.signal != Evidence.COMBINED]
-    parts = [f"{h.detail}@{h.field}" for h in sorted(detailed, key=lambda h: -h.score)[:3]]
-    parts += [f"{v.label}:{v.reason}" for v in evidence.verdicts[:1]]
-    if frag.nodes[symbol_id].parse_status == "recovered":
-        parts.append("recovered parse")
-    return ", ".join(parts)
+    return _why_from_evidence(frag.nodes.get(symbol_id), frag.evidence_for(symbol_id))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1454,18 +2105,33 @@ def _judge(
     max_items: int,
     ranking_ctx: EvalContext | None = None,
     target: tuple[str, ...] = (),
-) -> tuple[Frag, list[str]]:
-    """Judge a bounded head while retaining candidates outside the spend budget."""
+) -> tuple[Frag, list[str], frozenset[int], dict[str, object]]:
+    """Judge a bounded head while retaining unjudged tail and recording rejections."""
+    before_count = len(frag)
     narrowed = top(frag, max_items, **_ranking_options(ranking_ctx, target))
     judged = intent(narrowed, query, ctx, max_items=max_items)
+    rejected_ids = frozenset(narrowed.nodes.keys() - judged.nodes.keys())
     untouched = frag.induced(
         symbol_id for symbol_id in frag.nodes if symbol_id not in narrowed.nodes
     )
     combined = judged | untouched
-    return combined, [
-        *notes,
-        f"intent fallback ({reason}) judged {len(narrowed)} candidates, kept {len(combined)}",
-    ]
+    stats: dict[str, object] = {
+        "triggered": True,
+        "reason": reason,
+        "before_count": before_count,
+        "submitted_count": len(narrowed),
+        "after_count": len(combined),
+        "rejected_count": len(rejected_ids),
+    }
+    return (
+        combined,
+        [
+            *notes,
+            f"intent fallback ({reason}) judged {len(narrowed)} candidates, kept {len(combined)}",
+        ],
+        rejected_ids,
+        stats,
+    )
 
 
 def _namespace(
@@ -1475,6 +2141,7 @@ def _namespace(
     operator_trace: list[dict[str, object]] | None = None,
     *,
     target: tuple[str, ...] | None = None,
+    top_calls: list[tuple[Frag, int, int, int]] | None = None,
 ) -> dict[str, Any]:
     """What a generated script may reach.
 
@@ -1500,6 +2167,24 @@ def _namespace(
             bound.arguments["name"] = base if count == 1 else f"{base}#{count}"
         return match(*bound.args, **bound.kwargs)
 
+    bound_top = partial(top, **ranking_options)
+    if top_calls is not None:
+        top_sig = inspect.signature(bound_top)
+
+        @wraps(bound_top)
+        def script_top(*args: object, **kwargs: object) -> Frag:
+            bound = top_sig.bind(*args, **kwargs)
+            in_frag = bound.arguments["frag"]
+            n_arg = bound.arguments["n"]
+            result = bound_top(*args, **kwargs)
+            if isinstance(in_frag, Frag) and isinstance(result, Frag):
+                top_calls.append((result, len(in_frag), len(result), int(n_arg)))
+            return result
+
+        top_op: Any = script_top
+    else:
+        top_op = bound_top
+
     namespace = {
         "ctx": ctx,
         "eval_unit": eval_unit,
@@ -1511,7 +2196,7 @@ def _namespace(
         "project": project_frag,
         "degree": degree,
         "only": only,
-        "top": partial(top, **ranking_options),
+        "top": top_op,
         "score_of": script_score,
         "intent": intent if judge else _disabled_intent,
         "QueryUnit": QueryUnit,
@@ -1628,6 +2313,8 @@ def _codegen(
     brief: RetrievalBrief | None = None,
     probe: ProbeReport | None = None,
     candidate_limit: int | None = None,
+    pipeline_version: str = DEFAULT_PIPELINE_VERSION,
+    trailing_top_out: dict[str, object] | None = None,
 ) -> tuple[Frag, str, list[str], tuple[str, ...] | None]:
     """Share one repair budget, with at most one runtime retry and no paid replays."""
     from codesense.llm import ScriptGenerator
@@ -1650,7 +2337,7 @@ def _codegen(
         generation_context.update(brief=brief, probe=probe)
     if ctx.languages:
         generation_context["languages"] = ctx.languages
-    if effective_candidate_limit != CODEGEN_CANDIDATE_LIMIT:
+    if pipeline_version == "v1" and effective_candidate_limit != CODEGEN_CANDIDATE_LIMIT:
         generation_context["candidate_limit"] = effective_candidate_limit
     source = generator.generate(
         query,
@@ -1671,12 +2358,19 @@ def _codegen(
     )
     prior_errors: list[str] = []
     runtime_repaired = False
+    top_calls: list[tuple[Frag, int, int, int]] = []
     while True:
         operator_trace: list[dict[str, object]] = []
+        top_calls = []
         # A new namespace resets script-local auto names and trace state for
         # every candidate version; static validation always precedes execution.
         namespace = _namespace(
-            ctx, judge=judge, progress=progress, operator_trace=operator_trace, target=target
+            ctx,
+            judge=judge,
+            progress=progress,
+            operator_trace=operator_trace,
+            target=target,
+            top_calls=top_calls if trailing_top_out is not None else None,
         )
         # Repair the narrow, deterministic singleton-tuple shape before
         # signature validation. This cannot trigger operators or paid intent.
@@ -1763,8 +2457,33 @@ def _codegen(
             ) from failure
         _notify(progress, "codegen.repair.done", attempt=attempts, lines=source.count("\n") + 1)
     returned_target = target if target is not None else _returned_target(answer)
+    if trailing_top_out is not None:
+        matched_top = next(
+            (
+                (in_len, out_len, n_arg)
+                for res, in_len, out_len, n_arg in reversed(top_calls)
+                if res is answer
+            ),
+            None,
+        )
+        if matched_top is not None:
+            trailing_top_out.update(
+                detected=True,
+                limit_arg=matched_top[2],
+                input_count=matched_top[0],
+                output_count=matched_top[1],
+            )
+        else:
+            trailing_top_out.update(detected=False, output_count=len(answer))
+    # V2 keeps the script's returned candidate set intact (S1b is pass-through);
+    # V1 retains the historical secondary top() cap before target enforcement.
+    output_frag = (
+        top(answer, effective_candidate_limit, **_ranking_options(ctx, returned_target))
+        if pipeline_version == "v1"
+        else answer
+    )
     return (
-        top(answer, effective_candidate_limit, **_ranking_options(ctx, returned_target)),
+        output_frag,
         source,
         [
             f"{source.count(chr(10)) + 1}-line generated script; codegen attempts={attempts}",
